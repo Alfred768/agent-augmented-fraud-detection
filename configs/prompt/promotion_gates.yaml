@@ -1,0 +1,9 @@
+# Project starting gates for validation-only prompt selection. These are not Coinbase thresholds.
+primary_metric: dollar_weighted_recall
+minimum_primary_lift_over_upstream: 0.01
+minimum_f1_lift_over_upstream: 0.0
+minimum_parse_success_rate: 0.995
+maximum_legitimate_value_decline_rate: 0.01
+maximum_mean_prompt_tokens: 7000
+# Colab latency is not a production serving measurement. Set this only on comparable hardware.
+maximum_p95_latency_s: null

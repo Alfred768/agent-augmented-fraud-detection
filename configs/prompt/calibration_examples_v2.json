@@ -1,0 +1,161 @@
+[
+  {
+    "input": {
+      "current_transaction": {
+        "transaction_id": "cal-stable",
+        "event_time": "2026-01-08T12:00:00+00:00",
+        "amount": 44.0,
+        "currency": "USD",
+        "merchant_category": "grocery",
+        "channel": "card_present",
+        "country": "US",
+        "payment_method": "card-a",
+        "destination_id": "merchant-a"
+      },
+      "historical_summary": {
+        "prior_count_1h": 0,
+        "prior_count_24h": 2,
+        "prior_count_7d": 9,
+        "prior_amount_sum_24h": 81.0,
+        "prior_amount_mean_24h": 40.5,
+        "prior_amount_mean_7d": 42.0,
+        "seconds_since_previous": 7400.0,
+        "previous_country": "US",
+        "country_changed": false
+      },
+      "strictly_prior_transactions": [
+        {
+          "transaction_id": "cal-stable-prior",
+          "event_time": "2026-01-08T09:56:40+00:00",
+          "amount": 39.0,
+          "currency": "USD",
+          "merchant_category": "grocery",
+          "channel": "card_present",
+          "country": "US",
+          "payment_method": "card-a",
+          "destination_id": "merchant-a"
+        }
+      ]
+    },
+    "output": "RISK_LEVEL: 1"
+  },
+  {
+    "input": {
+      "current_transaction": {
+        "transaction_id": "cal-large-continuity",
+        "event_time": "2026-01-08T12:00:00+00:00",
+        "amount": 980.0,
+        "currency": "USD",
+        "merchant_category": "electronics",
+        "channel": "web",
+        "country": "US",
+        "payment_method": "card-a",
+        "destination_id": "merchant-repeat"
+      },
+      "historical_summary": {
+        "prior_count_1h": 0,
+        "prior_count_24h": 1,
+        "prior_count_7d": 7,
+        "prior_amount_sum_24h": 860.0,
+        "prior_amount_mean_24h": 860.0,
+        "prior_amount_mean_7d": 810.0,
+        "seconds_since_previous": 86400.0,
+        "previous_country": "US",
+        "country_changed": false
+      },
+      "strictly_prior_transactions": [
+        {
+          "transaction_id": "cal-large-prior",
+          "event_time": "2026-01-07T12:00:00+00:00",
+          "amount": 860.0,
+          "currency": "USD",
+          "merchant_category": "electronics",
+          "channel": "web",
+          "country": "US",
+          "payment_method": "card-a",
+          "destination_id": "merchant-repeat"
+        }
+      ]
+    },
+    "output": "RISK_LEVEL: 2"
+  },
+  {
+    "input": {
+      "current_transaction": {
+        "transaction_id": "cal-testing-escalation",
+        "event_time": "2026-01-08T12:00:00+00:00",
+        "amount": 1800.0,
+        "currency": "USD",
+        "merchant_category": "crypto",
+        "channel": "card_not_present",
+        "country": "SG",
+        "payment_method": "new-card",
+        "destination_id": "new-destination"
+      },
+      "historical_summary": {
+        "prior_count_1h": 6,
+        "prior_count_24h": 6,
+        "prior_count_7d": 6,
+        "prior_amount_sum_24h": 60.0,
+        "prior_amount_mean_24h": 10.0,
+        "prior_amount_mean_7d": 10.0,
+        "seconds_since_previous": 30.0,
+        "previous_country": "US",
+        "country_changed": true
+      },
+      "strictly_prior_transactions": [
+        {
+          "transaction_id": "cal-test-1",
+          "event_time": "2026-01-08T11:48:00+00:00",
+          "amount": 4.0,
+          "currency": "USD",
+          "merchant_category": "digital_goods",
+          "channel": "card_not_present",
+          "country": "US",
+          "payment_method": "old-card",
+          "destination_id": "test-destination-a"
+        },
+        {
+          "transaction_id": "cal-test-2",
+          "event_time": "2026-01-08T11:59:30+00:00",
+          "amount": 12.0,
+          "currency": "USD",
+          "merchant_category": "digital_goods",
+          "channel": "card_not_present",
+          "country": "US",
+          "payment_method": "new-card",
+          "destination_id": "test-destination-b"
+        }
+      ]
+    },
+    "output": "RISK_LEVEL: 5"
+  },
+  {
+    "input": {
+      "current_transaction": {
+        "transaction_id": "cal-ambiguous",
+        "event_time": "2026-01-08T12:00:00+00:00",
+        "amount": 210.0,
+        "currency": "USD",
+        "merchant_category": "travel",
+        "channel": "web",
+        "country": "CA",
+        "payment_method": "card-a",
+        "destination_id": "new-merchant"
+      },
+      "historical_summary": {
+        "prior_count_1h": 1,
+        "prior_count_24h": 2,
+        "prior_count_7d": 8,
+        "prior_amount_sum_24h": 170.0,
+        "prior_amount_mean_24h": 85.0,
+        "prior_amount_mean_7d": 92.0,
+        "seconds_since_previous": 3300.0,
+        "previous_country": "US",
+        "country_changed": true
+      },
+      "strictly_prior_transactions": []
+    },
+    "output": "RISK_LEVEL: 3"
+  }
+]

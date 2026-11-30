@@ -1,0 +1,63 @@
+# Canonical Coinbase-aligned open-model track.
+# Values labeled project_choice were not published by Coinbase and must be tuned on validation.
+experiment:
+  name: qwen3.5-9b-fraud-rlvr
+  track: canonical
+  model_id: Qwen/Qwen3.5-9B
+  model_revision: SET_IMMUTABLE_HF_REVISION
+  tokenizer_revision: SET_IMMUTABLE_HF_REVISION
+  skyrl_commit: a1e34dbf21003f66bd7921487fd47db6c154aba2
+  validation_status: schema_reviewed_not_gpu_executed
+  prompt_version: onramp-context-v1
+  parser_version: risk-level-line-v1
+  policy_version: policy-v1
+
+published_profile:
+  algorithm: GRPO
+  parameter_efficient_method: LoRA
+  framework: SkyRL
+  training_backend: Megatron
+  rollout_backend: vLLM
+  gpu: NVIDIA RTX PRO 6000 96GB
+  gpu_count: 1
+
+project_choices:
+  seed: 2026
+  precision: bf16
+  max_prompt_length: 8192
+  max_completion_length: 32
+  train_batch_size: 16
+  policy_mini_batch_size: 8
+  micro_train_batch_size_per_gpu: 1
+  rollouts_per_prompt: 8
+  rollout_temperature: 1.0
+  rollout_top_p: 1.0
+  eval_temperature: 0.0
+  enable_thinking: false
+  generator_batched: false
+  gdn_prefill_backend: triton
+  lora_rank: 16
+  lora_alpha: 32
+  lora_target_modules: all-linear
+  learning_rate: 0.000001
+  epochs: 1
+  update_epochs_per_batch: 1
+  use_kl_loss: true
+  vllm_gpu_memory_utilization: 0.60
+  block_at_or_above: 4
+  invalid_format_reward: -1.25
+  correct_reward: 1.0
+  incorrect_reward: -1.0
+  class_balance: balanced_prompt_sampling
+  evaluation_interval_steps: 10
+  checkpoint_interval_steps: 10
+
+selection:
+  primary_metric: dollar_weighted_recall_at_fixed_legitimate_value_decline
+  guardrails:
+    - precision
+    - legitimate_transaction_decline_rate
+    - parse_success_rate
+    - zero_variance_rollout_group_rate
+    - serving_p99_ms
+

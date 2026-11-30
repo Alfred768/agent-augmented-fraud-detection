@@ -1,0 +1,45 @@
+schema_version: 1
+bundle_id: fraud-handbook-upstream-v1
+status: project_owned_frozen_upstream
+
+# Learners on the main Agent track consume this bundle instead of rebuilding the
+# traditional model. Project maintainers create it by running the OPTIONAL
+# foundations notebooks once and publishing the resulting directory/archive.
+source_references:
+  dataset: fraud-detection-handbook-simulated-data-raw
+  methodology: fraud-detection-handbook
+  production_structure: mlrun-fraud-demo
+
+distribution:
+  # Intentionally null until a real, checksum-pinned release asset is published.
+  # Never put a fabricated or moving URL here.
+  release_url: null
+  redistribution_note: >-
+    The upstream simulated-data repository has no license file. Publish the
+    manifest and derived model artifacts only after completing a licensing review;
+    otherwise each learner must build the bundle from the pinned upstream source.
+
+required_files:
+  canonical_dataset: data/canonical/fraud-handbook-v1.parquet
+  canonical_manifest: data/canonical/fraud-handbook-v1.manifest.json
+  review_predictions: artifacts/traditional/public/review_predictions.parquet
+  split_manifest: artifacts/traditional/public/split_manifest.json
+  router_policy: artifacts/traditional/public/router_policy.json
+  upstream_artifact_manifest: artifacts/traditional/public/artifact_manifest.json
+  upstream_metrics: artifacts/traditional/public/metrics.json
+
+contract:
+  prediction_columns:
+    - transaction_id
+    - event_time
+    - customer_id
+    - amount
+    - is_fraud
+    - upstream_score
+    - route_action
+    - split
+  allowed_route_actions: [allow, review, block]
+  required_splits: [train_oof, validation, test]
+  learner_boundary: >-
+    The main track may inspect and validate these artifacts but must not retune the
+    upstream model, router, or split after beginning prompt/model comparison.

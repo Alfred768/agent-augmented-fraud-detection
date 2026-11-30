@@ -1,0 +1,58 @@
+[
+  {
+    "input": {
+      "current_transaction": {
+        "transaction_id": "example-low",
+        "event_time": "2026-01-01T12:00:00+00:00",
+        "amount": 42.0,
+        "currency": "USD",
+        "merchant_category": "grocery",
+        "channel": "card_present",
+        "country": "US",
+        "payment_method": "card",
+        "destination_id": "merchant-a"
+      },
+      "historical_summary": {
+        "prior_count_1h": 0,
+        "prior_count_24h": 2,
+        "prior_count_7d": 8,
+        "prior_amount_sum_24h": 75.0,
+        "prior_amount_mean_24h": 37.5,
+        "prior_amount_mean_7d": 40.0,
+        "seconds_since_previous": 7200.0,
+        "previous_country": "US",
+        "country_changed": false
+      },
+      "strictly_prior_transactions": []
+    },
+    "output": "RISK_LEVEL: 1"
+  },
+  {
+    "input": {
+      "current_transaction": {
+        "transaction_id": "example-high",
+        "event_time": "2026-01-01T12:00:00+00:00",
+        "amount": 1800.0,
+        "currency": "USD",
+        "merchant_category": "crypto",
+        "channel": "card_not_present",
+        "country": "SG",
+        "payment_method": "new_card",
+        "destination_id": "new-destination"
+      },
+      "historical_summary": {
+        "prior_count_1h": 6,
+        "prior_count_24h": 6,
+        "prior_count_7d": 6,
+        "prior_amount_sum_24h": 60.0,
+        "prior_amount_mean_24h": 10.0,
+        "prior_amount_mean_7d": 10.0,
+        "seconds_since_previous": 30.0,
+        "previous_country": "US",
+        "country_changed": true
+      },
+      "strictly_prior_transactions": []
+    },
+    "output": "RISK_LEVEL: 5"
+  }
+]

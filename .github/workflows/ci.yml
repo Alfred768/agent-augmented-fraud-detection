@@ -1,0 +1,24 @@
+name: fraud-system-ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  contracts-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: python -m pip install -e '.[dev,serving]'
+      - name: Lint
+        run: ruff check src tests scripts skyrl_recipe
+      - name: Test
+        run: pytest -q
+      - name: Validate notebook JSON
+        run: python -m json.tool notebooks/00_colab_setup.ipynb >/dev/null && python -m json.tool notebooks/01_traditional_fraud.ipynb >/dev/null && python -m json.tool notebooks/02_routing_and_prompts.ipynb >/dev/null && python -m json.tool notebooks/03_qwen_sft.ipynb >/dev/null && python -m json.tool notebooks/04_rlvr_grpo.ipynb >/dev/null && python -m json.tool notebooks/05_end_to_end.ipynb >/dev/null
+

@@ -1,0 +1,117 @@
+schema_version: 1
+reviewed_at: "2026-10-14"
+
+# This file pins the public implementations used as engineering references.
+# A pinned commit is evidence of what was inspected; it is not proof that the
+# complete upstream stack runs on our target hardware.
+references:
+  - id: coinbase-fraud-agent-series
+    role: product_architecture_and_published_results
+    urls:
+      - https://www.coinbase.com/blog/part-one-how-coinbase-built-evaluated-and-post-trained-a-fraud-agent
+      - https://www.coinbase.com/blog/part-two-owning-intelligence-series
+      - https://www.coinbase.com/blog/part-three-owning-intelligence-series
+    code_available: false
+    reuse_policy: facts_and_architecture_only
+    notes: >-
+      Coinbase did not publish the fraud data, traditional-model code, prompts,
+      routing thresholds, reward implementation, or exact SkyRL configuration.
+
+  - id: fraud-detection-handbook
+    repository: https://github.com/Fraud-Detection-Handbook/fraud-detection-handbook
+    commit: 81cf7d1714bb7b2f5b496407d9055d91dc68dc25
+    license: GPL-3.0
+    role: temporal_features_validation_and_fraud_metrics
+    inspected_paths:
+      - Chapter_3_GettingStarted/BaselineFeatureTransformation.ipynb
+      - Chapter_3_GettingStarted/BaselineModeling.ipynb
+      - Chapter_4_PerformanceMetrics/TopKBased.ipynb
+      - Chapter_5_ModelValidationAndSelection/ValidationStrategies.ipynb
+    reuse_policy: clean_room_reimplementation_of_methods
+    notes: >-
+      Excellent reproducible teaching reference. Do not paste GPL notebook code
+      into a differently licensed distribution without an explicit licensing decision.
+
+  - id: fraud-detection-handbook-simulated-data-raw
+    repository: https://github.com/Fraud-Detection-Handbook/simulated-data-raw
+    commit: 6e67dbd0a3bfe0d7ec33abc4bce5f37cd4ff0d6a
+    license: no_license_file_found
+    role: canonical_main_dataset
+    inspected_paths:
+      - data/2018-04-01.pkl
+      - data/2018-09-30.pkl
+    expected_snapshot:
+      start_date: "2018-04-01"
+      end_date: "2018-09-30"
+      daily_files: 183
+      rows: 1754155
+      fraud_rows: 14681
+    reuse_policy: download_from_upstream_for_experiment_do_not_vendor
+    notes: >-
+      The Handbook simulator chapter links this repository as the generated raw
+      dataset. Files are Python pickles and must be loaded only from the pinned,
+      trusted commit. The data repository itself contains no license file.
+
+  - id: feast-gcp-fraud-tutorial
+    repository: https://github.com/feast-dev/feast-gcp-fraud-tutorial
+    commit: 2555b40d63b54cd9468ce16c0afff8991ca97ca7
+    license: no_license_file_found
+    role: point_in_time_features_materialization_and_online_validation
+    inspected_paths:
+      - notebooks/Fraud_Detection_Tutorial.ipynb
+      - notebooks/Validating_Online_Features_While_Detecting_Fraud.ipynb
+    reuse_policy: comparison_only_until_license_is_clarified
+
+  - id: mlrun-fraud-demo
+    repository: https://github.com/mlrun/demo-fraud
+    commit: d1294bd168d8a87ea314e1ffea14244609c0d57e
+    license: Apache-2.0
+    role: notebook_to_pipeline_feature_store_training_and_serving_split
+    inspected_paths:
+      - 03-ingest-with-feature-store.ipynb
+      - 04-train-test-pipeline.ipynb
+      - 05-real-time-serving-pipeline.ipynb
+      - src/train_workflow.py
+      - src/train_sklearn.py
+      - src/serving.py
+    reuse_policy: adapt_with_attribution
+
+  - id: skyrl
+    repository: https://github.com/NovaSky-AI/SkyRL
+    commit: a1e34dbf21003f66bd7921487fd47db6c154aba2
+    license: Apache-2.0
+    role: qwen35_megatron_lora_grpo_and_custom_environment
+    inspected_paths:
+      - examples/train/megatron/run_megatron_dapo_qwen3.5_9b.sh
+      - examples/train/megatron/run_megatron_dapo_qwen3_30b_a3b_lora.sh
+      - examples/train/multiply/env.py
+      - examples/train/multiply/main_multiply.py
+      - skyrl/train/config/config.py
+      - skyrl/train/generators/skyrl_gym_generator.py
+    reuse_policy: adapt_with_attribution
+    validation_scope: >-
+      Upstream has an exact Qwen3.5-9B Megatron DAPO example on 8xH100 and
+      separate LoRA examples. It does not publish Coinbase's single-RTX-PRO-6000
+      fraud recipe, so the one-GPU combination still requires an actual cloud run.
+
+  - id: feast
+    repository: https://github.com/feast-dev/feast
+    commit: 2dfb9e6d1a37719fd11028d916094050f1cdd552
+    license: Apache-2.0
+    role: feature_store_runtime
+    reuse_policy: dependency_and_official_api_reference
+
+  - id: ray
+    repository: https://github.com/ray-project/ray
+    commit: 759a603c5bf00d53c526a21a0e8dc05f52396fe4
+    license: Apache-2.0
+    role: distributed_training_and_ray_serve_llm
+    reuse_policy: dependency_and_official_api_reference
+
+  - id: mlflow
+    repository: https://github.com/mlflow/mlflow
+    commit: c4736e82d0cd29bcfc0c8d9b4fbcfee65b3b9dd4
+    license: Apache-2.0
+    role: experiment_tracking_and_model_registry
+    reuse_policy: dependency_and_official_api_reference
+

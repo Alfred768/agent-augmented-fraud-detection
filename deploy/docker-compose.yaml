@@ -1,0 +1,56 @@
+services:
+  evidence-store:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 20
+    volumes:
+      - fraud-evidence-data:/data
+
+  llm:
+    image: ${VLLM_IMAGE:?Set VLLM_IMAGE to a tested immutable tag or digest}
+    command:
+      - --model=/models/qwen3.5-9b-fraud-rlvr
+      - --served-model-name=qwen3.5-9b-fraud-rlvr
+      - --max-model-len=8192
+      - --language-model-only
+      - --gpu-memory-utilization=0.90
+    volumes:
+      - ${MERGED_MODEL_DIR:?Set MERGED_MODEL_DIR}:/models/qwen3.5-9b-fraud-rlvr:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ports:
+      - "8000:8000"
+
+  risk-service:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.risk-service
+    environment:
+      FRAUD_SERVICE_CONFIG: /app/configs/production.yaml
+      FRAUD_MODEL_ARTIFACT: /models/traditional/model.joblib
+      LLM_BASE_URL: http://llm:8000
+      LLM_MODEL_ID: qwen3.5-9b-fraud-rlvr
+      FRAUD_EVIDENCE_BACKEND: redis
+      FRAUD_REDIS_URL: redis://evidence-store:6379/0
+    volumes:
+      - ${TRADITIONAL_MODEL_DIR:?Set TRADITIONAL_MODEL_DIR}:/models/traditional:ro
+    depends_on:
+      evidence-store:
+        condition: service_healthy
+      llm:
+        condition: service_started
+    ports:
+      - "8080:8080"
+
+volumes:
+  fraud-evidence-data:
+

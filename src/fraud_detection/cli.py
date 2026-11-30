@@ -1,0 +1,667 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from fraud_detection.config import load_config
+from fraud_detection.data.adapters import (
+    canonicalization_report,
+    canonicalize_fraud_handbook,
+    canonicalize_paysim,
+)
+from fraud_detection.data.synthetic import SimulationConfig, simulate_transactions
+from fraud_detection.evaluation.benchmark import (
+    freeze_benchmark,
+    score_frozen_benchmark,
+    verify_frozen_benchmark,
+)
+from fraud_detection.evaluation.metrics import (
+    evaluate_scores,
+    select_f1_threshold,
+    select_operating_threshold,
+)
+from fraud_detection.features.temporal import build_temporal_features, chronological_split
+from fraud_detection.models.traditional import (
+    DEFAULT_FEATURES,
+    add_point_in_time_features,
+    build_baseline_pipeline,
+    fit_platt_calibrator,
+    predict_fraud_probability,
+)
+from fraud_detection.prompts.render import render_review_prompts
+from fraud_detection.prompts.variants import cohort_sha256, load_prompt_variants
+from fraud_detection.routing.policy import select_router_policy
+from fraud_detection.serving.prompt import FraudPromptBuilder, PromptComponents
+from fraud_detection.upstream.bundle import (
+    freeze_upstream_bundle,
+    install_upstream_bundle,
+    verify_upstream_bundle,
+)
+
+
+def _json_default(value: Any) -> str:
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    raise TypeError(f"Cannot serialize {type(value)!r}")
+
+
+def command_simulate(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    values = config["simulation"]
+    simulation = SimulationConfig(
+        n_transactions=int(values["n_transactions"]),
+        n_customers=int(values["n_customers"]),
+        n_terminals=int(values["n_terminals"]),
+        n_days=int(values["n_days"]),
+        seed=int(config["seed"]),
+    )
+    frame = simulate_transactions(simulation)
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(output, index=False)
+    summary = {
+        "output": str(output),
+        "rows": len(frame),
+        "customers": int(frame["customer_id"].nunique()),
+        "fraud_count": int(frame["is_fraud"].sum()),
+        "fraud_prevalence": float(frame["is_fraud"].mean()),
+        "start": frame["event_time"].min(),
+        "end": frame["event_time"].max(),
+    }
+    print(json.dumps(summary, indent=2, default=_json_default))
+
+
+def command_canonicalize(args: argparse.Namespace) -> None:
+    source_path = Path(args.input)
+    if source_path.suffix.lower() in {".parquet", ".pq"}:
+        source = pd.read_parquet(source_path)
+    else:
+        source = pd.read_csv(source_path)
+    if args.source == "fraud-handbook":
+        canonical = canonicalize_fraud_handbook(
+            source, label_delay_days=args.label_delay_days
+        )
+    else:
+        if not args.timeline_origin:
+            raise ValueError("--timeline-origin with timezone is required for PaySim")
+        canonical = canonicalize_paysim(
+            source,
+            timeline_origin=args.timeline_origin,
+            label_delay_days=args.label_delay_days,
+        )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    canonical.to_parquet(output, index=False)
+    report = canonicalization_report(
+        canonical, label_delay_days=args.label_delay_days
+    )
+    manifest_path = output.with_suffix(".manifest.json")
+    manifest_path.write_text(
+        json.dumps(report.__dict__, indent=2), encoding="utf-8"
+    )
+    print(json.dumps({"output": str(output), **report.__dict__}, indent=2))
+
+
+def _split_manifest(split: Any) -> dict[str, Any]:
+    manifest: dict[str, Any] = {}
+    for name in ["train", "first_embargo", "validation", "second_embargo", "test"]:
+        frame = getattr(split, name)
+        manifest[name] = {
+            "rows": len(frame),
+            "start": frame["event_time"].min(),
+            "end": frame["event_time"].max(),
+            "fraud_count": int(frame["is_fraud"].sum()),
+            "fraud_prevalence": float(frame["is_fraud"].mean()),
+        }
+    return manifest
+
+
+def _make_model(model_config: dict[str, Any]):
+    return build_baseline_pipeline(
+        random_state=int(model_config["random_state"]),
+        max_iter=int(model_config["max_iter"]),
+        learning_rate=float(model_config["learning_rate"]),
+        max_leaf_nodes=int(model_config["max_leaf_nodes"]),
+        l2_regularization=float(model_config["l2_regularization"]),
+    )
+
+
+def _fit_temporally_calibrated_model(
+    frame: pd.DataFrame,
+    model_config: dict[str, Any],
+):
+    ordered = frame.sort_values(["event_time", "transaction_id"]).reset_index(drop=True)
+    fraction = float(model_config.get("calibration_fraction", 0.15))
+    cut = min(len(ordered) - 1, max(1, int(len(ordered) * (1.0 - fraction))))
+    fit_frame = ordered.iloc[:cut]
+    calibration_frame = ordered.iloc[cut:]
+    if fit_frame["is_fraud"].nunique() != 2:
+        raise ValueError("Model-fit window must contain both classes")
+    model = _make_model(model_config)
+    model.fit(fit_frame[DEFAULT_FEATURES.all], fit_frame["is_fraud"])
+    return fit_platt_calibrator(model, calibration_frame)
+
+
+def _expanding_oof_scores(
+    train: pd.DataFrame,
+    model_config: dict[str, Any],
+    n_chunks: int = 4,
+) -> pd.DataFrame:
+    """Score later training chunks using models fitted only on earlier matured rows."""
+    chunks = [chunk.copy() for chunk in np.array_split(train, n_chunks) if len(chunk)]
+    scored: list[pd.DataFrame] = []
+    for index in range(1, len(chunks)):
+        prediction_chunk = chunks[index]
+        cutoff = prediction_chunk["event_time"].min()
+        fit_frame = pd.concat(chunks[:index], ignore_index=True)
+        if "label_available_time" in fit_frame.columns:
+            label_time = pd.to_datetime(fit_frame["label_available_time"], utc=True)
+            fit_frame = fit_frame.loc[label_time <= cutoff].copy()
+        if len(fit_frame) < 100 or fit_frame["is_fraud"].nunique() < 2:
+            continue
+        try:
+            fold_model = _fit_temporally_calibrated_model(fit_frame, model_config)
+        except ValueError:
+            # Early folds can be too small for a separate calibration window. Skip them rather
+            # than mixing future rows or emitting scores on an incompatible scale.
+            continue
+        prediction_chunk = prediction_chunk.copy()
+        prediction_chunk["upstream_score"] = predict_fraud_probability(
+            fold_model, prediction_chunk[DEFAULT_FEATURES.all]
+        )
+        prediction_chunk["split"] = "train_oof"
+        scored.append(prediction_chunk)
+    if not scored:
+        raise RuntimeError("Unable to generate out-of-fold scores; increase the training data size")
+    return pd.concat(scored, ignore_index=True)
+
+
+def command_train_baseline(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    raw = pd.read_parquet(args.data)
+    feature_config = config["features"]
+    features = build_temporal_features(
+        raw,
+        customer_windows_hours=feature_config["customer_windows_hours"],
+        terminal_windows_hours=feature_config["terminal_windows_hours"],
+    )
+    features = add_point_in_time_features(features)
+    split = chronological_split(features, **config["split"])
+
+    validation_start = split.validation["event_time"].min()
+    train = split.train
+    if "label_available_time" in train.columns:
+        label_time = pd.to_datetime(train["label_available_time"], utc=True)
+        train = train.loc[label_time <= validation_start].copy()
+
+    model_config = config["model"]
+    oof_predictions = _expanding_oof_scores(split.train, model_config)
+    model = _fit_temporally_calibrated_model(train, model_config)
+
+    validation_scores = predict_fraud_probability(model, split.validation[DEFAULT_FEATURES.all])
+    if model_config.get("threshold_objective") == "f1":
+        threshold = select_f1_threshold(
+            split.validation["is_fraud"].to_numpy(), validation_scores
+        )
+    else:
+        threshold = select_operating_threshold(
+            split.validation["is_fraud"].to_numpy(),
+            validation_scores,
+            split.validation["amount"].to_numpy(),
+            max_legitimate_value_decline_rate=float(
+                model_config["maximum_legitimate_value_decline_rate"]
+            ),
+            min_precision=float(model_config["minimum_precision"]),
+        )
+    validation_metrics = evaluate_scores(
+        split.validation["is_fraud"].to_numpy(),
+        validation_scores,
+        split.validation["amount"].to_numpy(),
+        threshold,
+    )
+    test_scores = predict_fraud_probability(model, split.test[DEFAULT_FEATURES.all])
+
+    validation_predictions = split.validation.copy()
+    validation_predictions["upstream_score"] = validation_scores
+    validation_predictions["split"] = "validation"
+    predictions = split.test.copy()
+    predictions["upstream_score"] = test_scores
+    predictions["split"] = "test"
+    router_config = config["router"]
+    selection = select_router_policy(
+        validation_predictions,
+        block_threshold_candidates=[
+            float(value) for value in router_config["block_threshold_candidates"]
+        ],
+        review_lower_candidates=[
+            float(value) for value in router_config["review_lower_candidates"]
+        ],
+        max_review_rate=float(router_config["max_review_rate"]),
+        max_legitimate_value_block_rate=float(
+            router_config["max_legitimate_value_block_rate"]
+        ),
+        burst_count_1h=int(router_config["burst_count_1h"]),
+        high_amount=float(router_config["high_amount"]),
+    )
+    router = selection.policy
+    review_predictions = pd.concat(
+        [oof_predictions, validation_predictions, predictions], ignore_index=True
+    )
+    review_predictions["route_action"] = router.apply(review_predictions)
+    predictions = review_predictions.loc[review_predictions["split"] == "test"].copy()
+
+    artifacts = Path(args.artifacts_dir)
+    artifacts.mkdir(parents=True, exist_ok=True)
+    model_path = artifacts / "model.joblib"
+    joblib.dump(model, model_path)
+    prediction_columns = [
+        "transaction_id",
+        "event_time",
+        "customer_id",
+        "amount",
+        "is_fraud",
+        "upstream_score",
+        "route_action",
+        "split",
+        "customer_prior_count_1h",
+        "customer_prior_count_24h",
+        "customer_prior_amount_mean_24h",
+        "customer_seconds_since_previous",
+    ]
+    predictions[prediction_columns].to_parquet(
+        artifacts / "test_predictions.parquet", index=False
+    )
+    review_predictions[prediction_columns].to_parquet(
+        artifacts / "review_predictions.parquet", index=False
+    )
+    manifest = _split_manifest(split)
+    manifest["matured_training_rows"] = len(train)
+    (artifacts / "split_manifest.json").write_text(
+        json.dumps(manifest, indent=2, default=_json_default), encoding="utf-8"
+    )
+    router_report = {
+        "policy": asdict(selection.policy),
+        "validation": {
+            "review_rate": selection.review_rate,
+            "upstream_block_rate": selection.upstream_block_rate,
+            "fraud_value_covered_by_block_or_review": (
+                selection.fraud_value_covered_by_block_or_review
+            ),
+            "legitimate_value_block_rate": selection.legitimate_value_block_rate,
+        },
+    }
+    (artifacts / "router_policy.json").write_text(
+        json.dumps(router_report, indent=2), encoding="utf-8"
+    )
+    results = {
+        "validation": validation_metrics,
+        "operating_threshold": threshold,
+        "route_distribution": predictions["route_action"].value_counts(normalize=True).to_dict(),
+        "review_training_rows": int(
+            (
+                (review_predictions["split"] == "train_oof")
+                & (review_predictions["route_action"] == "review")
+            ).sum()
+        ),
+    }
+    (artifacts / "metrics.json").write_text(
+        json.dumps(results, indent=2), encoding="utf-8"
+    )
+    artifact_manifest = {
+        "model_sha256": _sha256(model_path),
+        "feature_columns": DEFAULT_FEATURES.all,
+        "operating_threshold": threshold,
+        "router_policy": asdict(selection.policy),
+        "configuration_sha256": hashlib.sha256(
+            json.dumps(config, sort_keys=True).encode("utf-8")
+        ).hexdigest(),
+    }
+    (artifacts / "artifact_manifest.json").write_text(
+        json.dumps(artifact_manifest, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(results, indent=2))
+
+
+def _prompt_builder_from_config(
+    prompt_config: dict[str, Any], project_root: Path
+) -> FraudPromptBuilder:
+    component_values = prompt_config.get("components", {})
+    return FraudPromptBuilder(
+        project_root / prompt_config["guidance_path"],
+        project_root / prompt_config["calibration_path"],
+        prompt_version=str(prompt_config["version"]),
+        target_input_tokens=int(prompt_config["target_input_tokens"]),
+        components=PromptComponents(
+            include_history=bool(component_values.get("include_history", True)),
+            include_historical_summary=bool(
+                component_values.get("include_historical_summary", True)
+            ),
+            include_guidance=bool(component_values.get("include_guidance", True)),
+            include_calibration_examples=bool(
+                component_values.get("include_calibration_examples", True)
+            ),
+        ),
+    )
+
+
+def command_build_prompts(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    raw = pd.read_parquet(args.data)
+    predictions = pd.read_parquet(args.predictions)
+    predictions = predictions.loc[predictions["split"].isin(args.splits)].copy()
+    project_root = Path(args.config).resolve().parent.parent
+    prompt_config = config["prompt"]
+    if args.prompt_variant_name:
+        if not args.prompt_variants:
+            raise ValueError(
+                "--prompt-variants is required with --prompt-variant-name"
+            )
+        variants = load_prompt_variants(
+            args.prompt_variants, project_root=project_root
+        )
+        selected = [
+            variant for variant in variants if variant.name == args.prompt_variant_name
+        ]
+        if len(selected) != 1:
+            names = ", ".join(variant.name for variant in variants)
+            raise ValueError(
+                f"Unknown prompt variant {args.prompt_variant_name!r}; available: {names}"
+            )
+        prompt_builder = selected[0].builder
+    else:
+        prompt_builder = _prompt_builder_from_config(prompt_config, project_root)
+    prompts = render_review_prompts(
+        raw,
+        predictions,
+        prompt_builder=prompt_builder,
+        history_size=int(config["prompt"]["history_size"]),
+    )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as handle:
+        for prompt in prompts:
+            handle.write(json.dumps(prompt, separators=(",", ":")) + "\n")
+    print(json.dumps({"output": str(output), "review_prompts": len(prompts)}, indent=2))
+
+
+def command_build_prompt_variants(args: argparse.Namespace) -> None:
+    """Render validation prompt ablations over one identical routed cohort."""
+    config = load_config(args.config)
+    raw = pd.read_parquet(args.data)
+    predictions = pd.read_parquet(args.predictions)
+    predictions = predictions.loc[predictions["split"].isin(args.splits)].copy()
+    project_root = Path(args.config).resolve().parent.parent
+    variants = load_prompt_variants(args.variants, project_root=project_root)
+    if args.names:
+        requested = set(args.names)
+        variants = [variant for variant in variants if variant.name in requested]
+        missing = requested.difference(variant.name for variant in variants)
+        if missing:
+            raise ValueError(f"Unknown prompt variants: {sorted(missing)}")
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest: dict[str, Any] = {"splits": list(args.splits), "variants": {}}
+    expected_ids: list[str] | None = None
+    for variant in variants:
+        prompts = render_review_prompts(
+            raw,
+            predictions,
+            prompt_builder=variant.builder,
+            history_size=int(config["prompt"]["history_size"]),
+        )
+        transaction_ids = [str(row["transaction_id"]) for row in prompts]
+        if expected_ids is None:
+            expected_ids = transaction_ids
+        elif transaction_ids != expected_ids:
+            raise ValueError(
+                f"Prompt variant {variant.name} does not preserve the identical routed cohort"
+            )
+
+        output = output_dir / f"{variant.name}.jsonl"
+        with output.open("w", encoding="utf-8") as handle:
+            for prompt in prompts:
+                handle.write(json.dumps(prompt, separators=(",", ":")) + "\n")
+        manifest["variants"][variant.name] = {
+            **variant.manifest(),
+            "output": str(output),
+            "rows": len(prompts),
+            "cohort_sha256": cohort_sha256(transaction_ids),
+            "file_sha256": _sha256(output),
+        }
+
+    manifest_path = output_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(json.dumps({"manifest": str(manifest_path), **manifest}, indent=2))
+
+
+def command_freeze_benchmark(args: argparse.Namespace) -> None:
+    result = freeze_benchmark(
+        spec_path=args.spec,
+        canonical_data_path=args.data,
+        predictions_path=args.predictions,
+        split_manifest_path=args.split_manifest,
+        router_policy_path=args.router_policy,
+        upstream_artifact_manifest_path=args.upstream_artifact_manifest,
+        prompt_selection_report_path=args.prompt_selection_report,
+        selected_prompt_manifest_path=args.selected_prompt_manifest,
+        output_dir=args.output_dir,
+    )
+    print(json.dumps(result, indent=2))
+
+
+def command_verify_benchmark(args: argparse.Namespace) -> None:
+    print(json.dumps(verify_frozen_benchmark(args.benchmark_dir), indent=2))
+
+
+def command_score_benchmark(args: argparse.Namespace) -> None:
+    outputs: dict[str, Path] = {}
+    for value in args.system:
+        if "=" not in value:
+            raise ValueError("Each --system must use NAME=/path/to/outputs.parquet")
+        name, path = value.split("=", 1)
+        if not name or not path or name in outputs:
+            raise ValueError(f"Invalid or duplicate --system value: {value}")
+        outputs[name] = Path(path)
+    report = score_frozen_benchmark(
+        benchmark_dir=args.benchmark_dir,
+        outputs_by_system=outputs,
+        split=args.split,
+        unseal_test=args.unseal_test,
+    )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps({"output": str(output), "gate_results": report["gate_results"]}, indent=2))
+
+
+def command_freeze_upstream_bundle(args: argparse.Namespace) -> None:
+    result = freeze_upstream_bundle(
+        config_path=args.config,
+        workspace_root=args.workspace_root,
+        output_dir=args.output_dir,
+    )
+    print(json.dumps(result, indent=2))
+
+
+def command_verify_upstream_bundle(args: argparse.Namespace) -> None:
+    print(json.dumps(verify_upstream_bundle(args.bundle_dir), indent=2))
+
+
+def command_install_upstream_bundle(args: argparse.Namespace) -> None:
+    result = install_upstream_bundle(
+        bundle_dir=args.bundle_dir,
+        workspace_root=args.workspace_root,
+        overwrite=args.overwrite,
+    )
+    print(json.dumps(result, indent=2))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Traditional + LLM fraud reproduction guide")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    simulate = commands.add_parser("simulate", help="Generate pipeline-development transactions")
+    simulate.add_argument("--config", required=True)
+    simulate.add_argument("--output", required=True)
+    simulate.set_defaults(func=command_simulate)
+
+    canonicalize = commands.add_parser(
+        "canonicalize", help="Map a supported public dataset to the event contract"
+    )
+    canonicalize.add_argument(
+        "--source", choices=["fraud-handbook", "paysim"], required=True
+    )
+    canonicalize.add_argument("--input", required=True)
+    canonicalize.add_argument("--output", required=True)
+    canonicalize.add_argument("--label-delay-days", type=int, default=30)
+    canonicalize.add_argument(
+        "--timeline-origin",
+        help="PaySim only; ISO-8601 timestamp with timezone for relative step zero",
+    )
+    canonicalize.set_defaults(func=command_canonicalize)
+
+    baseline = commands.add_parser("train-baseline", help="Train the traditional fraud baseline")
+    baseline.add_argument("--config", required=True)
+    baseline.add_argument("--data", required=True)
+    baseline.add_argument("--artifacts-dir", required=True)
+    baseline.set_defaults(func=command_train_baseline)
+
+    prompts = commands.add_parser("build-prompts", help="Render prompts for routed transactions")
+    prompts.add_argument("--config", required=True)
+    prompts.add_argument("--data", required=True)
+    prompts.add_argument("--predictions", required=True)
+    prompts.add_argument("--output", required=True)
+    prompts.add_argument(
+        "--prompt-variants",
+        help="Variant registry used with --prompt-variant-name",
+    )
+    prompts.add_argument(
+        "--prompt-variant-name",
+        help="Render this frozen prompt variant instead of configs/base.yaml prompt",
+    )
+    prompts.add_argument(
+        "--splits",
+        nargs="+",
+        default=["train_oof", "validation"],
+        choices=["train_oof", "validation", "test"],
+        help="Test must be rendered only after the experiment is frozen",
+    )
+    prompts.set_defaults(func=command_build_prompts)
+
+    prompt_variants = commands.add_parser(
+        "build-prompt-variants",
+        help="Render versioned prompt ablations over one routed cohort",
+    )
+    prompt_variants.add_argument("--config", required=True)
+    prompt_variants.add_argument("--variants", required=True)
+    prompt_variants.add_argument("--data", required=True)
+    prompt_variants.add_argument("--predictions", required=True)
+    prompt_variants.add_argument("--output-dir", required=True)
+    prompt_variants.add_argument(
+        "--names",
+        nargs="+",
+        help="Optional subset of declared variant names to render",
+    )
+    prompt_variants.add_argument(
+        "--splits",
+        nargs="+",
+        default=["validation"],
+        choices=["train_oof", "validation", "test"],
+        help="Use validation for prompt selection; do not render test before freezing",
+    )
+    prompt_variants.set_defaults(func=command_build_prompt_variants)
+
+    freeze = commands.add_parser(
+        "freeze-benchmark",
+        help="Freeze the public contextual-fraud benchmark before model training",
+    )
+    freeze.add_argument("--spec", required=True)
+    freeze.add_argument("--data", required=True, help="Canonical transaction Parquet")
+    freeze.add_argument("--predictions", required=True, help="Frozen review predictions")
+    freeze.add_argument("--split-manifest", required=True)
+    freeze.add_argument("--router-policy", required=True)
+    freeze.add_argument("--upstream-artifact-manifest", required=True)
+    freeze.add_argument("--prompt-selection-report", required=True)
+    freeze.add_argument("--selected-prompt-manifest", required=True)
+    freeze.add_argument("--output-dir", required=True)
+    freeze.set_defaults(func=command_freeze_benchmark)
+
+    verify = commands.add_parser(
+        "verify-benchmark", help="Recompute hashes and cohort checks for a frozen benchmark"
+    )
+    verify.add_argument("--benchmark-dir", required=True)
+    verify.set_defaults(func=command_verify_benchmark)
+
+    score = commands.add_parser(
+        "score-benchmark",
+        help="Score reviewer outputs on the frozen validation or sealed test cohort",
+    )
+    score.add_argument("--benchmark-dir", required=True)
+    score.add_argument("--split", choices=["validation", "test"], required=True)
+    score.add_argument(
+        "--system",
+        action="append",
+        required=True,
+        metavar="NAME=PARQUET",
+        help="Repeat once per reviewer system",
+    )
+    score.add_argument("--output", required=True)
+    score.add_argument(
+        "--unseal-test",
+        action="store_true",
+        help="Explicitly acknowledge the one-time final-test access",
+    )
+    score.set_defaults(func=command_score_benchmark)
+
+    freeze_upstream = commands.add_parser(
+        "freeze-upstream-bundle",
+        help="Package a frozen traditional fraud stack for the Agent-first track",
+    )
+    freeze_upstream.add_argument("--config", required=True)
+    freeze_upstream.add_argument("--workspace-root", required=True)
+    freeze_upstream.add_argument("--output-dir", required=True)
+    freeze_upstream.set_defaults(func=command_freeze_upstream_bundle)
+
+    verify_upstream = commands.add_parser(
+        "verify-upstream-bundle",
+        help="Verify all files and contracts in a frozen upstream bundle",
+    )
+    verify_upstream.add_argument("--bundle-dir", required=True)
+    verify_upstream.set_defaults(func=command_verify_upstream_bundle)
+
+    install_upstream = commands.add_parser(
+        "install-upstream-bundle",
+        help="Install a verified upstream bundle into stable workspace paths",
+    )
+    install_upstream.add_argument("--bundle-dir", required=True)
+    install_upstream.add_argument("--workspace-root", required=True)
+    install_upstream.add_argument("--overwrite", action="store_true")
+    install_upstream.set_defaults(func=command_install_upstream_bundle)
+    return parser
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
+

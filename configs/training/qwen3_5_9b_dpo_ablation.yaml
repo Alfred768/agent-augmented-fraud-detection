@@ -1,0 +1,48 @@
+schema_version: 1
+experiment_id: qwen3.5-9b-dpo-ablation-v1
+status: optional_ablation
+
+model:
+  id: Qwen/Qwen3.5-9B
+  revision: SET_IMMUTABLE_HF_REVISION
+  max_length: 8192
+
+preference_data:
+  source_split: train_oof
+  selection_split: validation
+  chosen_mapping:
+    fraud: "RISK_LEVEL: 5"
+    legitimate: "RISK_LEVEL: 1"
+  rejected_mapping:
+    fraud: "RISK_LEVEL: 1"
+    legitimate: "RISK_LEVEL: 5"
+  note: >-
+    This deterministic preference mapping is a project-owned ablation. It is not
+    Coinbase's published training data and it is weaker than preferences built
+    from multiple sampled responses with richer, outcome-aware ranking rules.
+
+lora:
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: all-linear
+  exclude_modules_regex: ".*(visual|vision).*"
+
+training:
+  loss_type: sigmoid
+  beta: 0.1
+  epochs: 1
+  learning_rate: 1.0e-5
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 64
+  per_device_eval_batch_size: 1
+  eval_steps: 25
+  save_steps: 25
+  seed: 2026
+
+promotion:
+  compare_against:
+    - qwen_base_selected_prompt
+    - qwen_sft_selected_prompt
+  benchmark: configs/benchmarks/contextual_fraud_v1.yaml
+  test_access: forbidden_until_validation_selection

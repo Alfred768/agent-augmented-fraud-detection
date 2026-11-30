@@ -1,0 +1,37 @@
+# Optional supervised ablation. This is not a required step in Coinbase's published GRPO recipe.
+experiment:
+  name: qwen3.5-9b-fraud-sft-ablation
+  track: ablation
+  model_id: Qwen/Qwen3.5-9B
+  model_revision: SET_IMMUTABLE_HF_REVISION
+  tokenizer_revision: SET_IMMUTABLE_HF_REVISION
+  prompt_version: onramp-context-v1
+  parser_version: risk-level-line-v1
+
+project_choices:
+  seed: 2026
+  precision: bf16
+  epochs: 2
+  learning_rate: 0.00002
+  effective_batch_size: 64
+  micro_batch_size: 1
+  gradient_accumulation_steps: 64
+  max_sequence_length: 8192
+  completion_only_loss: true
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_target_modules: all-linear
+  lora_exclude_modules_regex: ".*(visual|vision).*"
+  target_mapping:
+    legitimate: "RISK_LEVEL: 1"
+    fraud: "RISK_LEVEL: 5"
+
+selection:
+  primary_metric: dollar_weighted_recall_at_fixed_legitimate_value_decline
+  guardrails:
+    - precision
+    - legitimate_transaction_decline_rate
+    - parse_success_rate
+    - serving_p99_ms
+

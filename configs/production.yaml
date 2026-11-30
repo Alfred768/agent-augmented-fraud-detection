@@ -1,0 +1,78 @@
+service:
+  name: fraud-risk-service
+  environment: production
+  batch_limit: 256
+
+traditional_model:
+  # Override with FRAUD_MODEL_ARTIFACT in deployed environments.
+  artifact_path: artifacts/baseline/model.joblib
+  version: hist-gbdt-v1
+  slo_p99_ms: 50
+
+# Coinbase says streaming history is supplied to its serving layer, but does not disclose the
+# storage implementation. Redis is this project's bounded online-state substitute. The public
+# decision endpoint ignores caller-supplied related_history when this backend is active.
+evidence_store:
+  backend: redis
+  redis_url: ${FRAUD_REDIS_URL}
+  key_prefix: fraud:evidence:v1
+  max_events: 1000
+  lookback_days: 30
+  ttl_days: 45
+  timeout_ms: 20
+
+rules:
+  hard_amount_limit: 20000.0
+  burst_count_10m: 8
+  blocked_countries: []
+  blocked_payment_methods: []
+
+policy:
+  # Replace these project defaults with the frozen validation-selected router_policy.json values
+  # during release promotion. Coinbase did not publish its thresholds.
+  version: policy-v1
+  upstream_block_threshold: 0.90
+  review_score_lower: 0.12
+  review_score_upper: 0.90
+  review_risk_level_threshold: 4
+  review_burst_count_1h: 4
+  review_high_amount: 900.0
+  # Project policy, not a Coinbase parameter. Never silently continue with fabricated empty state.
+  evidence_failure_action: block
+
+prompt:
+  version: onramp-context-v1
+  target_input_tokens: 7000
+  guidance_path: configs/prompt/review_guidance.md
+  calibration_path: configs/prompt/calibration_examples.json
+  components:
+    include_history: true
+    include_historical_summary: true
+    include_guidance: true
+    include_calibration_examples: true
+
+llm:
+  timeout_seconds: 1.20
+  max_retries: 1
+  circuit_failure_threshold: 5
+  circuit_recovery_seconds: 30
+  primary:
+    base_url: http://localhost:8000
+    model: qwen3.5-9b-fraud-rlvr
+  fallback:
+    enabled: false
+    base_url: http://fallback-llm:8000
+    model: qwen3.5-9b-fraud-previous
+
+slos:
+  state_read_p99_ms: 20
+  evidence_prepare_p99_ms: 15
+  prompt_build_p99_ms: 20
+  total_non_review_p99_ms: 75
+  total_review_p50_ms: 800
+  total_review_p99_ms: 1200
+  llm_request_p50_ms: 750
+  llm_request_p99_ms: 1100
+  minimum_parse_success_rate: 0.999
+  maximum_fallback_rate: 0.005
+

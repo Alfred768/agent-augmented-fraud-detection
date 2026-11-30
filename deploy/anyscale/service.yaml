@@ -1,0 +1,46 @@
+# Replace the uppercase placeholders with resources in your Anyscale organization.
+# This is a service-config superset of the Ray Serve applications above.
+name: coinbase-aligned-fraud-risk
+image_uri: YOUR_ANYSCALE_IMAGE_URI
+compute_config: YOUR_COMPUTE_CONFIG_WITH_L40S_WORKERS
+cloud: YOUR_ANYSCALE_CLOUD
+project: YOUR_ANYSCALE_PROJECT
+query_auth_token_enabled: true
+
+applications:
+  - name: fraud_llm
+    route_prefix: /llm
+    import_path: ray.serve.llm:build_openai_app
+    args:
+      llm_configs:
+        - model_loading_config:
+            model_id: qwen3.5-9b-fraud-rlvr
+            model_source:
+              bucket_uri: YOUR_PRIVATE_BUCKET_URI/qwen3.5-9b-fraud-rlvr
+          accelerator_type: L40S
+          engine_kwargs:
+            tensor_parallel_size: 1
+            max_model_len: 8192
+            language_model_only: true
+            gpu_memory_utilization: 0.90
+          deployment_config:
+            max_ongoing_requests: 8
+            autoscaling_config:
+              min_replicas: 2
+              max_replicas: 8
+              target_ongoing_requests: 4
+              upscale_delay_s: 5
+              downscale_delay_s: 300
+
+  - name: fraud_risk
+    route_prefix: /
+    import_path: fraud_detection.serving.ray_app:app
+    runtime_env:
+      env_vars:
+        FRAUD_SERVICE_CONFIG: configs/production.yaml
+        FRAUD_MODEL_ARTIFACT: /mnt/models/traditional/model.joblib
+        LLM_BASE_URL: http://127.0.0.1:8000/llm
+        LLM_MODEL_ID: qwen3.5-9b-fraud-rlvr
+        FRAUD_EVIDENCE_BACKEND: redis
+        FRAUD_REDIS_URL: YOUR_PRIVATE_REDIS_URL_FROM_SECRET_MANAGER
+

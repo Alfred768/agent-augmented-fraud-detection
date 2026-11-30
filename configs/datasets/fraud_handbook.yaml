@@ -1,0 +1,48 @@
+schema_version: 1
+dataset_id: fraud-handbook-simulated-v1
+role: canonical_main_dataset
+
+source:
+  repository: https://github.com/Fraud-Detection-Handbook/simulated-data-raw
+  commit: 6e67dbd0a3bfe0d7ec33abc4bce5f37cd4ff0d6a
+  url_template: https://raw.githubusercontent.com/Fraud-Detection-Handbook/simulated-data-raw/{commit}/data/{date}.pkl
+  start_date: "2018-04-01"
+  end_date: "2018-09-30"
+  expected_daily_files: 183
+  expected_rows: 1754155
+  expected_fraud_rows: 14681
+  license: no_license_file_found_in_data_repository
+  redistribution_policy: download_from_upstream_do_not_vendor
+
+native_schema:
+  required_columns:
+    - TRANSACTION_ID
+    - TX_DATETIME
+    - CUSTOMER_ID
+    - TERMINAL_ID
+    - TX_AMOUNT
+    - TX_FRAUD
+  ignored_source_columns:
+    - TX_TIME_SECONDS
+    - TX_TIME_DAYS
+    - TX_FRAUD_SCENARIO
+
+canonicalization:
+  column_mapping:
+    TRANSACTION_ID: transaction_id
+    TX_DATETIME: event_time
+    CUSTOMER_ID: customer_id
+    TERMINAL_ID: terminal_id
+    TX_AMOUNT: amount
+    TX_FRAUD: is_fraud
+  assumed_label_delay_days: 30
+  static_values:
+    merchant_category: simulated_terminal
+    channel: simulated_card
+    country: ZZ
+    currency: SIM
+
+paths_relative_to_drive_root:
+  raw_directory: data/raw/fraud-handbook/daily
+  canonical_file: data/canonical/fraud-handbook-v1.parquet
+  manifest_file: data/canonical/fraud-handbook-v1.manifest.json

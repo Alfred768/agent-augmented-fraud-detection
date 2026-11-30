@@ -1,0 +1,45 @@
+# Validation-only prompt experiment registry. These are project variants, not Coinbase prompts.
+variants:
+  current_only_v0:
+    version: current-only-v0
+    target_input_tokens: 7000
+    guidance_path: configs/prompt/review_guidance.md
+    calibration_path: configs/prompt/calibration_examples.json
+    components:
+      include_history: false
+      include_historical_summary: false
+      include_guidance: false
+      include_calibration_examples: false
+
+  history_guidance_v1:
+    version: history-guidance-v1
+    target_input_tokens: 7000
+    guidance_path: configs/prompt/review_guidance.md
+    calibration_path: configs/prompt/calibration_examples.json
+    components:
+      include_history: true
+      include_historical_summary: false
+      include_guidance: true
+      include_calibration_examples: false
+
+  full_context_v1:
+    version: onramp-context-v1
+    target_input_tokens: 7000
+    guidance_path: configs/prompt/review_guidance.md
+    calibration_path: configs/prompt/calibration_examples.json
+    components:
+      include_history: true
+      include_historical_summary: true
+      include_guidance: true
+      include_calibration_examples: true
+
+  full_context_v2:
+    version: onramp-context-v2
+    target_input_tokens: 7000
+    guidance_path: configs/prompt/review_guidance_v2.md
+    calibration_path: configs/prompt/calibration_examples_v2.json
+    components:
+      include_history: true
+      include_historical_summary: true
+      include_guidance: true
+      include_calibration_examples: true

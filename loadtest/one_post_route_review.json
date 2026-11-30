@@ -1,0 +1,23 @@
+{
+  "request_id": "loadtest-post-route-review",
+  "current_transaction": {
+    "transaction_id": "tx-current",
+    "event_time": "2026-01-02T12:00:00Z",
+    "customer_id": "customer-hash-1",
+    "terminal_id": "terminal-hash-2",
+    "amount": 950.0,
+    "currency": "USD",
+    "merchant_category": "digital_goods",
+    "channel": "web",
+    "country": "US",
+    "payment_method": "card",
+    "destination_id": "destination-hash-2"
+  },
+  "upstream_action": "review",
+  "upstream_score": 0.5,
+  "upstream_rule_hits": [],
+  "upstream_model_version": "hist-gbdt-v1",
+  "upstream_policy_version": "router-policy-v1",
+  "upstream_latency_ms": 18.4,
+  "upstream_metadata": {}
+}
