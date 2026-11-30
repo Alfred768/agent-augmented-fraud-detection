@@ -562,7 +562,7 @@ In a clean 96GB environment:
 
 ```bash
 git clone <this-repository>
-cd Fintuning_Fraud_Detection
+cd agent-augmented-fraud-detection
 git clone https://github.com/NovaSky-AI/SkyRL.git external/SkyRL
 cd external/SkyRL
 # checkout the exact commit recorded in the run manifest

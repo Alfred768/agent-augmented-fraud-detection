@@ -7,6 +7,8 @@ from textwrap import indent
 
 import nbformat as nbf
 
+from colab_bootstrap import normalize_all
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -76,9 +78,9 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import yaml
 
-PROJECT_ROOT = Path('/content/Fintuning_Fraud_Detection')
+PROJECT_ROOT = Path('/content/agent-augmented-fraud-detection')
 DRIVE_ROOT = Path('/content/drive/MyDrive/fraud-detection-reproduction')
-subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-e', str(PROJECT_ROOT)], check=True)
+subprocess.run([sys.executable, '-m', 'pip', 'install', str(PROJECT_ROOT)], check=True)
 
 from fraud_detection.evaluation.llm import attach_llm_decisions
 from fraud_detection.evaluation.prompt_experiments import (
@@ -492,9 +494,9 @@ from pathlib import Path
 
 import pandas as pd
 
-PROJECT_ROOT = Path('/content/Fintuning_Fraud_Detection')
+PROJECT_ROOT = Path('/content/agent-augmented-fraud-detection')
 DRIVE_ROOT = Path('/content/drive/MyDrive/fraud-detection-reproduction')
-subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-e', str(PROJECT_ROOT)], check=True)
+subprocess.run([sys.executable, '-m', 'pip', 'install', str(PROJECT_ROOT)], check=True)
 
 BASELINE = DRIVE_ROOT / 'artifacts/traditional/public'
 CANONICAL_DATA = DRIVE_ROOT / 'data/canonical/fraud-handbook-v1.parquet'
@@ -746,7 +748,7 @@ print('Post-training is justified by the frozen validation decision for:',
     if "PROMPT_SELECTION_REPORT" not in grpo.cells[2].source:
         grpo.cells[2].source += "\n" + grpo_addition
     grpo_benchmark_addition = """
-subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-e', str(PROJECT_ROOT)], check=True)
+subprocess.run([sys.executable, '-m', 'pip', 'install', str(PROJECT_ROOT)], check=True)
 BENCHMARK_DIR = DRIVE_ROOT / 'artifacts/benchmark/contextual-fraud-review-v1'
 subprocess.run([
     sys.executable, '-m', 'fraud_detection.cli', 'verify-benchmark',
@@ -809,3 +811,4 @@ if __name__ == "__main__":
     build_prompt_notebook()
     update_training_notebooks()
     update_test_notebook()
+    normalize_all(ROOT)

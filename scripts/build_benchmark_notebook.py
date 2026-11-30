@@ -4,6 +4,8 @@ from pathlib import Path
 
 import nbformat as nbf
 
+from colab_bootstrap import normalize_notebook
+
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "notebooks/04_freeze_benchmark.ipynb"
 
@@ -77,10 +79,10 @@ from google.colab import drive
 
 drive.mount('/content/drive')
 
-REPO_ROOT = Path('/content/Fintuning_Fraud_Detection')
+REPO_ROOT = Path('/content/agent-augmented-fraud-detection')
 DRIVE_ROOT = Path('/content/drive/MyDrive/fraud-detection-reproduction')
 
-subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-e', str(REPO_ROOT)], check=True)
+subprocess.run([sys.executable, '-m', 'pip', 'install', str(REPO_ROOT)], check=True)
 
 SPEC = REPO_ROOT / 'configs/benchmarks/contextual_fraud_v1.yaml'
 CANONICAL_DATA = DRIVE_ROOT / 'data/canonical/fraud-handbook-v1.parquet'
@@ -295,4 +297,5 @@ notebook = nbf.v4.new_notebook(
     },
 )
 nbf.write(notebook, OUTPUT)
+normalize_notebook(OUTPUT)
 print(OUTPUT)

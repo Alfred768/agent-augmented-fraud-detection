@@ -261,15 +261,22 @@ These notebooks are not deleted or simplified. They now produce the immutable
 bundle consumed by the default course, so both tracks meet at the same artifact
 contract.
 
-## Before opening notebook 00
+## Running any notebook in Colab
 
-1. Put this repository at `/content/Fintuning_Fraud_Detection` in Colab.
-2. Use Google Drive for persistent artifacts; Colab's `/content` disk is temporary.
+1. Open any notebook directly; its first code cell clones or updates the repository at
+   `/content/agent-augmented-fraud-detection` and installs the project in that session.
+2. Use Google Drive for persistent hand-off artifacts; Colab's `/content` disk and
+   Python variables are temporary and are never shared between notebooks.
 3. Read the [Colab and remote-GPU guide](COLAB.md). Colab is the interface, not a
    promise that a free or single-GPU runtime can run the 9B GRPO experiment.
 4. Keep separate runtimes for CPU preparation, Transformers/TRL experiments,
    SkyRL training, and Ray/vLLM serving.
 5. Do not render final test prompts or open test labels before notebook 07.
+
+Notebook 00 is an environment diagnostic and teaching notebook, not a source of
+runtime state for later notebooks. You may close each Colab session after its
+artifacts have been written to Drive; the next notebook starts from a fresh session
+and reads the preceding stage's durable files from Drive.
 
 ## Frozen upstream dependency
 

@@ -10,6 +10,8 @@ from pathlib import Path
 
 import nbformat as nbf
 
+from colab_bootstrap import normalize_all
+
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOKS = ROOT / "notebooks"
 
@@ -86,8 +88,9 @@ fit and no threshold is tuned in this notebook.
             """
 ## 0. Setup
 
-Run notebook 00 first. This notebook needs CPU only. It fails closed if the bundle
-is missing, modified, incomplete, or conflicts with different existing artifacts.
+This notebook bootstraps a fresh Colab session independently and needs CPU only.
+It fails closed if the bundle is missing, modified, incomplete, or conflicts with
+different existing artifacts.
 """
         ),
         code(
@@ -104,13 +107,13 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-PROJECT_ROOT = Path('/content/Fintuning_Fraud_Detection')
+PROJECT_ROOT = Path('/content/agent-augmented-fraud-detection')
 DRIVE_ROOT = Path('/content/drive/MyDrive/fraud-detection-reproduction')
 CONFIG = PROJECT_ROOT / 'configs/upstream/fraud_handbook_v1.yaml'
 BUNDLE_DIR = DRIVE_ROOT / 'upstream/fraud-handbook-upstream-v1'
 
-assert (PROJECT_ROOT / 'pyproject.toml').exists(), 'Run notebook 00 or restore the repository.'
-subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-e', str(PROJECT_ROOT)], check=True)
+assert (PROJECT_ROOT / 'pyproject.toml').exists(), 'Repository bootstrap failed.'
+subprocess.run([sys.executable, '-m', 'pip', 'install', str(PROJECT_ROOT)], check=True)
 
 bundle_config = yaml.safe_load(CONFIG.read_text())
 display(pd.DataFrame([
@@ -640,3 +643,4 @@ if __name__ == "__main__":
     update_optional_notebooks()
     update_sft_dpo_notebook()
     update_later_notebooks()
+    normalize_all(ROOT)

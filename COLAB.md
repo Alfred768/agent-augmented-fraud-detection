@@ -2,6 +2,17 @@
 
 Colab is the notebook interface for this course; it is not a fixed hardware assumption. Select a runtime that satisfies the stage. If Colab does not offer the required GPU, keep the same notebook and launch the job on a compatible cloud GPU rather than silently changing the model.
 
+## Independent notebook sessions
+
+Do not depend on Python variables, installed packages, or `/content` files created
+by another notebook. Every project notebook starts with the same bootstrap: it
+mounts Drive, clones or fast-forwards the repository, installs the package into the
+current kernel environment, and records the actual commit. Stages exchange durable
+files through Google Drive.
+
+Notebook 00 explains and diagnoses this setup; it is not a prerequisite runtime
+whose in-memory state must survive for notebooks 01–07 or the OPTIONAL track.
+
 ## Canonical runtime profiles
 
 | Stage | Required profile | Status |
@@ -47,15 +58,51 @@ Keep temporary rollout files and model caches on fast local disk. Synchronize ch
 from google.colab import drive
 drive.mount("/content/drive")
 
+import importlib
+import subprocess
+import sys
 from pathlib import Path
+
+REPO_URL = "https://github.com/Alfred768/agent-augmented-fraud-detection.git"
+PROJECT_ROOT = Path("/content/agent-augmented-fraud-detection")
 DRIVE_ROOT = Path("/content/drive/MyDrive/fraud-detection-reproduction")
+
+if (PROJECT_ROOT / ".git").exists():
+    subprocess.run(
+        ["git", "-C", str(PROJECT_ROOT), "pull", "--ff-only"],
+        check=True,
+    )
+elif PROJECT_ROOT.exists():
+    raise RuntimeError(f"{PROJECT_ROOT} exists but is not a Git repository")
+else:
+    subprocess.run(["git", "clone", REPO_URL, str(PROJECT_ROOT)], check=True)
+
+subprocess.run(
+    [sys.executable, "-m", "pip", "install", f"{PROJECT_ROOT}[dev]"],
+    check=True,
+)
+
+source_root = str(PROJECT_ROOT / "src")
+if source_root not in sys.path:
+    sys.path.insert(0, source_root)
+importlib.invalidate_caches()
+
 for path in [
-    "upstream", "data/raw", "data/canonical", "data/features", "artifacts/traditional",
-    "artifacts/qwen-base", "artifacts/qwen-sft-ablation", "artifacts/qwen-dpo-ablation", "artifacts/qwen-grpo",
-    "artifacts/merged", "reports", "manifests", "deployment",
+    "upstream", "data/raw", "data/interim", "data/processed",
+    "artifacts", "reports", "run-manifests",
 ]:
     (DRIVE_ROOT / path).mkdir(parents=True, exist_ok=True)
+
+GIT_COMMIT = subprocess.check_output(
+    ["git", "-C", str(PROJECT_ROOT), "rev-parse", "HEAD"],
+    text=True,
+).strip()
+print(PROJECT_ROOT, GIT_COMMIT, DRIVE_ROOT)
 ```
+
+The canonical bootstrap source used to normalize generated notebooks is
+`scripts/colab_bootstrap.py`; update that source rather than editing ten divergent
+copies by hand.
 
 Use Colab Secrets, the cloud provider's secret manager, or workload identity for credentials. Never store API tokens in a cell, notebook output, Git, a prompt dataset, or a model artifact.
 
