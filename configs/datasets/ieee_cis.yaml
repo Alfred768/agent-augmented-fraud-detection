@@ -23,6 +23,17 @@ source:
       bytes: 26529680
       rows: 144233
       sha256: b63c725d8377be90a995268d97f347c17d456b95db45807adcf9f59cd603c37c
+  unlabeled_files:
+    test_transaction.csv:
+      bytes: 613194934
+      rows: 506691
+      sha256: null
+      role: private_unlabeled_inference_and_drift_snapshot
+    test_identity.csv:
+      bytes: 25796968
+      rows: 141907
+      sha256: null
+      role: private_unlabeled_identity_context
   expected_fraud_rows: 20663
   transaction_dt_min: 86400
   transaction_dt_max: 15811131

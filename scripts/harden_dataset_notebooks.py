@@ -19,9 +19,9 @@ def harden_optional_ingestion(path: Path) -> None:
     notebook = nbf.read(path, as_version=4)
     _cell(notebook, "title").source = """# OPTIONAL 01 — Prepare the real-world IEEE-CIS/Vesta dataset
 
-**Outcome:** privately download the labeled IEEE-CIS fraud-detection training data,
-verify the exact files, convert them into the project schema, and save a canonical
-Parquet snapshot plus provenance manifest to your Google Drive.
+**Outcome:** privately download all four IEEE-CIS train/test transaction and
+identity files, verify them, convert the labeled train rows into the project
+schema, and save a canonical Parquet snapshot plus provenance manifest to Drive.
 
 The rows came from Vesta's real-world e-commerce transactions, but the public data
 is historical and anonymized. It is useful for realistic research; it is not a
@@ -34,13 +34,17 @@ describes the source as Vesta's real-world e-commerce transactions. Access is
 subject to the [competition rules](https://www.kaggle.com/competitions/ieee-fraud-detection/rules).
 
 Before running, join/accept the competition rules and add `KAGGLE_USERNAME` and
-`KAGGLE_KEY` to Colab Secrets. The notebook downloads only the two labeled train
-files. It never publishes raw rows, the canonical Parquet, or the frozen bundle.
+`KAGGLE_KEY` to Colab Secrets. The notebook downloads the four train/test
+transaction and identity files. It never publishes raw rows, the canonical
+Parquet, or the frozen bundle.
 
-**Expected result:** 590,540 transactions, 20,663 fraud labels, and the private
-Drive files `ieee-cis-vesta-v1.parquet` and
-`ieee-cis-vesta-v1.manifest.json`. Every count, file size, SHA-256, and timeline
-bound is checked before output is accepted."""
+**Expected result:** 590,540 labeled train transactions, 20,663 train fraud
+labels, 506,691 unlabeled test transactions, and the private Drive files
+`ieee-cis-vesta-v1.parquet` and `ieee-cis-vesta-v1.manifest.json`. The official
+test labels are not public, so test rows are retained for inference and drift
+inspection—not mixed into supervised training or labeled evaluation. Every row
+count and file size is checked; SHA-256 is computed for all four files and checked
+against the pinned digest where the project has one."""
     _cell(notebook, "goal").source = """## What this conversion does
 
 `TransactionDT` is a relative offset, not a disclosed calendar timestamp. The
@@ -85,13 +89,95 @@ print('Canonical output:', CANONICAL_PATH)
 '''
     _cell(notebook, "setup").source = setup
 
+    cleanup_tag = "legacy-handbook-cleanup"
+    notebook.cells = [
+        cell
+        for cell in notebook.cells
+        if cleanup_tag not in cell.metadata.get("tags", [])
+    ]
+    setup_index = next(
+        index for index, cell in enumerate(notebook.cells) if cell.get("id") == "setup"
+    )
+    cleanup_markdown = nbf.v4.new_markdown_cell(
+        """## Optional migration cleanup — remove the old Handbook snapshot
+
+Run the next cell once if this Drive workspace previously ran the synthetic
+Handbook version. It starts in preview mode. For OPTIONAL 01-only cleanup, delete
+only the legacy source targets. Delete shared traditional artifacts only if they
+were produced from the old Handbook data and you have not yet rebuilt them from
+IEEE-CIS. Deletion is permanent in the mounted Drive path."""
+    )
+    cleanup_markdown.metadata["tags"] = [cleanup_tag]
+    cleanup_code = nbf.v4.new_code_cell(
+        '''import shutil
+
+legacy_source_targets = [
+    DRIVE_ROOT / 'data/raw/fraud-handbook',
+    DRIVE_ROOT / 'data/canonical/fraud-handbook-v1.parquet',
+    DRIVE_ROOT / 'data/canonical/fraud-handbook-v1.manifest.json',
+    DRIVE_ROOT / 'upstream/fraud-handbook-upstream-v1',
+]
+shared_derived_targets = [
+    DRIVE_ROOT / 'artifacts/traditional/public',
+]
+
+DELETE_LEGACY_SOURCE = False
+DELETE_SHARED_TRADITIONAL_ARTIFACTS = False
+CONFIRM_DELETE = ''  # Set to DELETE_LEGACY_HANDBOOK after reviewing the preview.
+
+selected_targets = list(legacy_source_targets)
+if DELETE_SHARED_TRADITIONAL_ARTIFACTS:
+    selected_targets.extend(shared_derived_targets)
+
+preview = []
+for target in selected_targets:
+    if target.is_dir():
+        bytes_used = sum(path.stat().st_size for path in target.rglob('*') if path.is_file())
+        kind = 'directory'
+    elif target.is_file():
+        bytes_used = target.stat().st_size
+        kind = 'file'
+    else:
+        bytes_used = 0
+        kind = 'missing'
+    preview.append({'path': str(target), 'kind': kind, 'bytes': bytes_used})
+display(pd.DataFrame(preview))
+
+if DELETE_LEGACY_SOURCE or DELETE_SHARED_TRADITIONAL_ARTIFACTS:
+    if CONFIRM_DELETE != 'DELETE_LEGACY_HANDBOOK':
+        raise RuntimeError('Review the preview, then set the exact confirmation string.')
+    deletion_targets = []
+    if DELETE_LEGACY_SOURCE:
+        deletion_targets.extend(legacy_source_targets)
+    if DELETE_SHARED_TRADITIONAL_ARTIFACTS:
+        deletion_targets.extend(shared_derived_targets)
+    for target in deletion_targets:
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.is_file():
+            target.unlink()
+        print('Removed' if not target.exists() else 'FAILED', target)
+else:
+    print('Preview only — nothing was deleted.')'''
+    )
+    cleanup_code.metadata["tags"] = [cleanup_tag]
+    notebook.cells[setup_index + 1 : setup_index + 1] = [cleanup_markdown, cleanup_code]
+
     _cell(notebook, "source-contract-heading").source = """## Step 1 — Inspect the frozen source contract
 
-This checked-in configuration pins the two authorized Kaggle files and documents
-all transformations and known limitations."""
-    _cell(notebook, "inspect-config").source = """display(pd.DataFrame([
-    {'file': name, **contract}
-    for name, contract in source_config['labeled_files'].items()
+This checked-in configuration describes all four authorized Kaggle files and
+documents their roles, transformations, and known limitations."""
+    _cell(notebook, "inspect-config").source = """file_contracts = {
+    **source_config['labeled_files'],
+    **source_config['unlabeled_files'],
+}
+display(pd.DataFrame([
+    {
+        'file': name,
+        'labeled': name in source_config['labeled_files'],
+        **contract,
+    }
+    for name, contract in file_contracts.items()
 ]))
 print(json.dumps({
     'dataset_id': dataset_config['dataset_id'],
@@ -122,7 +208,10 @@ def verify_file(path: Path, contract: dict) -> dict:
     if not path.exists():
         raise FileNotFoundError(path)
     actual = {'bytes': path.stat().st_size, 'sha256': sha256_file(path)}
-    if actual['bytes'] != int(contract['bytes']) or actual['sha256'] != contract['sha256']:
+    expected_sha256 = contract.get('sha256')
+    if actual['bytes'] != int(contract['bytes']):
+        raise ValueError(f'File-size mismatch for {path.name}: {actual}')
+    if expected_sha256 and actual['sha256'] != expected_sha256:
         raise ValueError(f'Integrity mismatch for {path.name}: {actual}')
     return actual
 
@@ -140,7 +229,7 @@ except Exception as exc:
         'and accept the IEEE-CIS competition rules.'
     ) from exc
 
-for file_name, contract in source_config['labeled_files'].items():
+for file_name, contract in file_contracts.items():
     destination = RAW_DIR / file_name
     try:
         verification = verify_file(destination, contract)
@@ -161,19 +250,28 @@ for file_name, contract in source_config['labeled_files'].items():
     print('Verified', file_name, verification)
 
 raw_file_manifest = pd.DataFrame([
-    {'file': name, 'path': str(RAW_DIR / name), **verify_file(RAW_DIR / name, contract)}
-    for name, contract in source_config['labeled_files'].items()
+    {
+        'file': name,
+        'path': str(RAW_DIR / name),
+        'labeled': name in source_config['labeled_files'],
+        **verify_file(RAW_DIR / name, contract),
+    }
+    for name, contract in file_contracts.items()
 ])
 display(raw_file_manifest)'''
     _cell(notebook, "native-load-heading").source = """## Step 3 — Load only the required columns and validate the native tables
 
-The transaction table owns the label and amount; the optional identity table is
-left-joined on `TransactionID`. Exact source counts and timeline bounds are gates,
-not informational prints."""
+The train transaction table owns the label and amount; identity tables are joined
+by `TransactionID`. Test is checked as a complete unlabeled inference snapshot.
+Exact source counts and timeline bounds are gates, not informational prints."""
     _cell(notebook, "load-native").source = '''tx_columns = canonical_config['transaction_columns']
 identity_columns = canonical_config['identity_columns']
 transactions = pd.read_csv(RAW_DIR / 'train_transaction.csv', usecols=tx_columns)
 identities = pd.read_csv(RAW_DIR / 'train_identity.csv', usecols=identity_columns)
+test_transactions = pd.read_csv(
+    RAW_DIR / 'test_transaction.csv', usecols=['TransactionID', 'TransactionDT']
+)
+test_identities = pd.read_csv(RAW_DIR / 'test_identity.csv', usecols=['TransactionID'])
 
 tx_contract = source_config['labeled_files']['train_transaction.csv']
 id_contract = source_config['labeled_files']['train_identity.csv']
@@ -185,12 +283,24 @@ assert int(transactions['isFraud'].sum()) == int(source_config['expected_fraud_r
 assert int(transactions['TransactionDT'].min()) == int(source_config['transaction_dt_min'])
 assert int(transactions['TransactionDT'].max()) == int(source_config['transaction_dt_max'])
 
+test_tx_contract = source_config['unlabeled_files']['test_transaction.csv']
+test_id_contract = source_config['unlabeled_files']['test_identity.csv']
+assert len(test_transactions) == int(test_tx_contract['rows'])
+assert len(test_identities) == int(test_id_contract['rows'])
+assert test_transactions['TransactionID'].is_unique
+assert test_identities['TransactionID'].is_unique
+assert test_identities['TransactionID'].isin(test_transactions['TransactionID']).all()
+test_header = pd.read_csv(RAW_DIR / 'test_transaction.csv', nrows=0).columns
+assert 'isFraud' not in test_header, 'Official test rows must remain unlabeled.'
+
 native_transactions = transactions.merge(
     identities, on='TransactionID', how='left', validate='one_to_one'
 )
 assert len(native_transactions) == len(transactions)
 display(native_transactions.head())
-print('Rows with identity data:', int(native_transactions['DeviceType'].notna().sum()))'''
+print('Train rows with identity data:', int(native_transactions['DeviceType'].notna().sum()))
+print('Verified unlabeled test rows:', len(test_transactions))
+del test_transactions, test_identities'''
     _cell(notebook, "quality-heading").source = """## Step 4 — Inspect real temporal coverage and class imbalance
 
 The chart uses relative transaction days. It must not be presented as a disclosed
@@ -268,6 +378,8 @@ assert int(saved['is_fraud'].sum()) == int(source_config['expected_fraud_rows'])
 assert saved_manifest['dataset_id'] == 'ieee-cis-vesta-real-v1'
 assert saved_manifest['canonical']['sha256'] == sha256_file(CANONICAL_PATH)
 assert saved_manifest['dataset_config']['source']['contains_real_transactions'] is True
+assert {row['file'] for row in saved_manifest['source_files']} == set(file_contracts)
+assert sum(not row['labeled'] for row in saved_manifest['source_files']) == 2
 print('PASS — verified real-world canonical dataset is ready for OPTIONAL 02')'''
     _cell(notebook, "next-steps").source = """## Next step and evidence boundary
 
@@ -380,6 +492,8 @@ def harden_dataset_notebooks(root: Path) -> None:
         notebook = nbf.read(path, as_version=4)
         changed = False
         for cell in notebook.cells:
+            if "legacy-handbook-cleanup" in cell.metadata.get("tags", []):
+                continue
             revised = cell.source
             for old, new in replacements.items():
                 revised = revised.replace(old, new)

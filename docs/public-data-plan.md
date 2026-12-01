@@ -3,8 +3,10 @@
 The main project dataset is no longer a reader choice. The canonical notebooks
 use the labeled IEEE-CIS/Vesta training snapshot pinned in
 `configs/datasets/ieee_cis.yaml`: 590,540 anonymized real-world e-commerce
-transactions and 20,663 fraud rows. The optional foundation notebooks privately
-download, verify, canonicalize, model, and freeze it.
+train transactions and 20,663 fraud rows, plus 506,691 official unlabeled test
+transactions retained for inference and drift inspection. The optional foundation
+notebooks privately download and verify all four transaction/identity files,
+canonicalize only labeled train rows, then model and freeze that labeled snapshot.
 Mainline notebook 01 verifies that bundle; notebooks 02–07 consume the exact
 installed artifacts without guessing source columns or retraining the upstream.
 

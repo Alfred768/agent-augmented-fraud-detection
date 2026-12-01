@@ -55,7 +55,9 @@ values must not be presented as recovered business semantics.
 - **IEEE-CIS/Vesta (canonical main dataset):** OPTIONAL 01 joins the labeled
   transaction and identity tables, retains the relative timeline, hashes declared
   masked-field composites into entity proxies, and adds an assumed 30-day label
-  delay. Mainline notebook 01 only verifies and installs the frozen result.
+  delay. It also retains the official test transaction/identity files privately as
+  an unlabeled inference/drift snapshot; they never enter supervised training or
+  labeled evaluation. Mainline notebook 01 only verifies and installs the frozen result.
 - **PaySim:** treat `nameOrig` as the primary entity and inspect all balance fields for leakage.
   `isFraud`, not `isFlaggedFraud`, is the target.
 - **Fraud Detection Handbook:** retained only as a legacy synthetic fixture and

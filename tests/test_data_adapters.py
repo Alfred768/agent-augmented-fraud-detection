@@ -94,6 +94,12 @@ def test_ieee_cis_dataset_contract_records_real_but_anonymized_source() -> None:
     assert source["kind"] == "anonymized_real_world_ecommerce_transactions"
     assert source["contains_real_transactions"] is True
     assert source["license"] == "subject_to_kaggle_competition_rules"
+    assert source["unlabeled_files"]["test_transaction.csv"]["rows"] == 506_691
+    assert source["unlabeled_files"]["test_identity.csv"]["rows"] == 141_907
+    assert all(
+        contract["sha256"] is None
+        for contract in source["unlabeled_files"].values()
+    )
 
 
 def test_ieee_cis_adapter_builds_hashed_proxies_and_relative_timeline() -> None:
