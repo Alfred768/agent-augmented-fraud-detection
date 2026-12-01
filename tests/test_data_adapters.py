@@ -96,9 +96,12 @@ def test_ieee_cis_dataset_contract_records_real_but_anonymized_source() -> None:
     assert source["license"] == "subject_to_kaggle_competition_rules"
     assert source["unlabeled_files"]["test_transaction.csv"]["rows"] == 506_691
     assert source["unlabeled_files"]["test_identity.csv"]["rows"] == 141_907
-    assert all(
-        contract["sha256"] is None
-        for contract in source["unlabeled_files"].values()
+    assert source["unlabeled_files"]["test_identity.csv"]["bytes"] == 25_797_161
+    assert source["unlabeled_files"]["test_transaction.csv"]["sha256"] == (
+        "2a8e51f1d335a86025d2b7f45beb9b78d0ab1edd726ef531d8b71a8a0065c011"
+    )
+    assert source["unlabeled_files"]["test_identity.csv"]["sha256"] == (
+        "3e5978cb13ca5e72f52babc4349ae0125e14b87ca8bfabe952ab67bb4ff1e10b"
     )
 
 

@@ -27,12 +27,12 @@ source:
     test_transaction.csv:
       bytes: 613194934
       rows: 506691
-      sha256: null
+      sha256: 2a8e51f1d335a86025d2b7f45beb9b78d0ab1edd726ef531d8b71a8a0065c011
       role: private_unlabeled_inference_and_drift_snapshot
     test_identity.csv:
-      bytes: 25796968
+      bytes: 25797161
       rows: 141907
-      sha256: null
+      sha256: 3e5978cb13ca5e72f52babc4349ae0125e14b87ca8bfabe952ab67bb4ff1e10b
       role: private_unlabeled_identity_context
   expected_fraud_rows: 20663
   transaction_dt_min: 86400

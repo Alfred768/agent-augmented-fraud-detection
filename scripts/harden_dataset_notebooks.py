@@ -45,8 +45,8 @@ labels, 506,691 unlabeled test transactions, and the private Drive files
 `ieee-cis-vesta-v1.parquet` and `ieee-cis-vesta-v1.manifest.json`. The official
 test labels are not public, so test rows are retained for inference and drift
 inspection—not mixed into supervised training or labeled evaluation. Every row
-count and file size is checked; SHA-256 is computed for all four files and checked
-against the pinned digest where the project has one."""
+count, exact byte size, and SHA-256 is checked against the pinned four-file
+contract before output is accepted."""
     _cell(notebook, "goal").source = """## What this conversion does
 
 `TransactionDT` is a relative offset, not a disclosed calendar timestamp. The
