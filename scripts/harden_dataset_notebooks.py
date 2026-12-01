@@ -33,8 +33,10 @@ model will actually be deployed."""
 describes the source as Vesta's real-world e-commerce transactions. Access is
 subject to the [competition rules](https://www.kaggle.com/competitions/ieee-fraud-detection/rules).
 
-Before running, join/accept the competition rules and add `KAGGLE_USERNAME` and
-`KAGGLE_KEY` to Colab Secrets. The notebook downloads the four train/test
+Before running, join/accept the competition rules. This notebook supports the
+existing Colab setup where secret `KAGGLE_KEY` contains the current `KGAT_...`
+token, then maps it internally to `KAGGLE_API_TOKEN`; the official secret name
+`KAGGLE_API_TOKEN` is also accepted. The notebook downloads the four train/test
 transaction and identity files. It never publishes raw rows, the canonical
 Parquet, or the frozen bundle.
 
@@ -64,6 +66,7 @@ required directories."""
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -192,7 +195,9 @@ assert source_config['contains_real_transactions'] is True"""
 
 The credentials are read from Colab Secrets and placed only in this runtime's
 environment. If Kaggle returns 403, accept the competition rules in your browser
-and retry. Existing verified files are reused."""
+and retry. Existing verified files are reused. Missing or invalid files are
+downloaded individually with the same `python -m kaggle.cli` command already
+confirmed to work in this Colab environment."""
     _cell(notebook, "download-data").source = '''from google.colab import userdata
 
 
@@ -217,16 +222,26 @@ def verify_file(path: Path, contract: dict) -> dict:
 
 
 try:
-    kaggle_username = userdata.get('KAGGLE_USERNAME')
-    kaggle_key = userdata.get('KAGGLE_KEY')
-    if not kaggle_username or not kaggle_key:
-        raise ValueError('Kaggle secret is empty')
-    os.environ['KAGGLE_USERNAME'] = kaggle_username
-    os.environ['KAGGLE_KEY'] = kaggle_key
+    # This project intentionally supports the user's existing Colab secret name:
+    # KAGGLE_KEY contains a current KGAT_ token, not a legacy API key.
+    def read_secret(name: str) -> str | None:
+        try:
+            value = userdata.get(name)
+        except Exception:
+            return None
+        return value.strip() if value and value.strip() else None
+
+
+    kaggle_token = read_secret('KAGGLE_KEY') or read_secret('KAGGLE_API_TOKEN')
+    if not kaggle_token or not kaggle_token.strip():
+        raise ValueError('Kaggle API token is empty')
+    os.environ.pop('KAGGLE_USERNAME', None)
+    os.environ.pop('KAGGLE_KEY', None)
+    os.environ['KAGGLE_API_TOKEN'] = kaggle_token
 except Exception as exc:
     raise RuntimeError(
-        'Add KAGGLE_USERNAME and KAGGLE_KEY to Colab Secrets, allow notebook access, '
-        'and accept the IEEE-CIS competition rules.'
+        'Add KAGGLE_KEY containing the KGAT_ token (or KAGGLE_API_TOKEN) to '
+        'Colab Secrets, enable notebook access, and accept the competition rules.'
     ) from exc
 
 for file_name, contract in file_contracts.items():
@@ -237,14 +252,38 @@ for file_name, contract in file_contracts.items():
         archive = RAW_DIR / f'{file_name}.zip'
         if archive.exists():
             archive.unlink()
-        subprocess.run([
-            sys.executable, '-m', 'kaggle', 'competitions', 'download',
-            '-c', source_config['competition'], '-f', file_name, '-p', str(RAW_DIR),
-        ], check=True)
+        result = subprocess.run(
+            [
+                sys.executable, '-m', 'kaggle.cli', 'competitions', 'download',
+                '-c', source_config['competition'], '-f', file_name,
+                '-p', str(RAW_DIR),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f'Kaggle download failed for {file_name}.\\n'
+                f'STDOUT:\\n{result.stdout[-4000:]}\\n'
+                f'STDERR:\\n{result.stderr[-4000:]}'
+            )
+        if not archive.exists():
+            raise FileNotFoundError(
+                f'Kaggle reported success but did not create {archive}. '
+                f'STDOUT: {result.stdout[-2000:]}'
+            )
         with zipfile.ZipFile(archive) as bundle:
-            if bundle.namelist() != [file_name]:
-                raise ValueError(f'Unexpected archive members: {bundle.namelist()}')
-            bundle.extract(file_name, RAW_DIR)
+            members_by_name = {Path(member).name: member for member in bundle.namelist()}
+            if file_name not in members_by_name:
+                raise ValueError(
+                    f'Archive for {file_name} contains {sorted(members_by_name)}'
+                )
+            partial = destination.with_suffix(destination.suffix + '.part')
+            if partial.exists():
+                partial.unlink()
+            with bundle.open(members_by_name[file_name]) as source, partial.open('wb') as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+            partial.replace(destination)
         archive.unlink()
         verification = verify_file(destination, contract)
     print('Verified', file_name, verification)

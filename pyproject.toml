@@ -21,7 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 data = [
-  "kaggle>=1.6",
+  "kaggle>=2.2.5",
 ]
 llm = [
   "accelerate>=1.0",

@@ -13,7 +13,7 @@ source:
   redistribution_policy: never_vendor_or_publish_raw_or_derived_row_level_data
   access_requirements:
     - accept_the_kaggle_competition_rules
-    - provide_KAGGLE_USERNAME_and_KAGGLE_KEY_via_colab_secrets
+    - provide_current_KGAT_token_via_KAGGLE_KEY_or_KAGGLE_API_TOKEN_colab_secret
   labeled_files:
     train_transaction.csv:
       bytes: 683351067
