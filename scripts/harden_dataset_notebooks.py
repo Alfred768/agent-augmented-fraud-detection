@@ -110,6 +110,7 @@ only the legacy source targets. Delete shared traditional artifacts only if they
 were produced from the old Handbook data and you have not yet rebuilt them from
 IEEE-CIS. Deletion is permanent in the mounted Drive path."""
     )
+    cleanup_markdown["id"] = "3b37c638"
     cleanup_markdown.metadata["tags"] = [cleanup_tag]
     cleanup_code = nbf.v4.new_code_cell(
         '''import shutil
@@ -163,6 +164,7 @@ if DELETE_LEGACY_SOURCE or DELETE_SHARED_TRADITIONAL_ARTIFACTS:
 else:
     print('Preview only — nothing was deleted.')'''
     )
+    cleanup_code["id"] = "59d10e2c"
     cleanup_code.metadata["tags"] = [cleanup_tag]
     notebook.cells[setup_index + 1 : setup_index + 1] = [cleanup_markdown, cleanup_code]
 
@@ -437,22 +439,35 @@ authorized production population."""
 def harden_downstream(root: Path) -> None:
     path = root / "notebooks/optional/02_traditional_fraud.ipynb"
     notebook = nbf.read(path, as_version=4)
-    notebook.cells[0].source = """# OPTIONAL 02 — Train the traditional model on IEEE-CIS/Vesta
+    notebook.cells[0].source = """# OPTIONAL 02 — Compare and freeze traditional fraud models
 
-**Outcome:** consume OPTIONAL 01's verified real-world canonical dataset, train a
-time-aware traditional fraud model and router, then freeze the private upstream
-bundle required by the Agent and Qwen track."""
+**Outcome:** consume OPTIONAL 01's verified real-world canonical dataset, compare
+three CPU-compatible time-aware models, select one on validation PR-AUC, inspect
+its error/routing profile, and freeze the private upstream bundle required by the
+Agent and Qwen track."""
     notebook.cells[1].source = """## Input and expected result
 
 Input is the private IEEE-CIS canonical Parquet in Drive. This Notebook does not
-download data and is independently runnable. It produces predictions, temporal
+download data and is independently runnable. It compares logistic regression,
+histogram gradient boosting, and random forest on the chronological validation
+window. It produces the selected model, validation diagnostics, predictions,
 split metadata, router policy, metrics, and `ieee-cis-upstream-v1`.
+
+The final test labels remain procedurally sealed here. Notebook 07 opens them once
+after the Agent prompt, checkpoints, parser, and policy are frozen, then compares
+`upstream_only` with every Agent system on the same full population. This prevents
+test results from being used to tune the reviewer.
 
 Historical anonymized benchmark performance is research evidence, not a production
 service-level claim."""
     setup = _cell(notebook, "7243e13b").source
     setup = setup.replace("data/canonical/fraud-handbook-v1.parquet", "data/canonical/ieee-cis-vesta-v1.parquet")
     setup = setup.replace("data/canonical/fraud-handbook-v1.manifest.json", "data/canonical/ieee-cis-vesta-v1.manifest.json")
+    if "import matplotlib.pyplot as plt" not in setup:
+        setup = setup.replace(
+            "import pandas as pd",
+            "import matplotlib.pyplot as plt\nimport numpy as np\nimport pandas as pd",
+        )
     _cell(notebook, "7243e13b").source = setup
     _cell(notebook, "2a822ba7").source = '''dataset_manifest = json.loads(DATASET_MANIFEST.read_text(encoding='utf-8'))
 assert dataset_manifest['dataset_id'] == 'ieee-cis-vesta-real-v1'
@@ -467,13 +482,208 @@ display(pd.Series({
     'fraud_count': int(tx.is_fraud.sum()), 'fraud_rate': tx.is_fraud.mean(),
     'pseudo_start': tx.event_time.min(), 'pseudo_end': tx.event_time.max(),
 }))'''
+    _cell(notebook, "f3a76e68").source = '''tx['event_time'] = pd.to_datetime(tx['event_time'], utc=True)
+tx['label_available_time'] = pd.to_datetime(tx['label_available_time'], utc=True)
+tx['label_delay_days'] = (
+    tx.label_available_time - tx.event_time
+).dt.total_seconds() / 86400
+weekly = tx.groupby(tx.event_time.dt.to_period('W').astype(str)).agg(
+    transactions=('transaction_id', 'size'),
+    fraud_rate=('is_fraud', 'mean'),
+)
+fig, axes = plt.subplots(2, 1, figsize=(12, 6), sharex=True)
+weekly['transactions'].plot(ax=axes[0], color='#4C78A8')
+weekly['fraud_rate'].plot(ax=axes[1], color='#E45756')
+axes[0].set_title('Transactions across the source-relative timeline')
+axes[0].set_ylabel('Transactions')
+axes[1].set_title('Fraud prevalence changes over time')
+axes[1].set_ylabel('Fraud rate')
+axes[1].set_xlabel('Source-relative week')
+for axis in axes:
+    axis.grid(axis='y', alpha=0.25)
+plt.tight_layout()
+display(weekly.describe())
+display(tx.label_delay_days.describe())'''
+    _cell(notebook, "8c8cb786").source = """## 3. Compare models and freeze the upstream winner
+
+All three candidates use the same point-in-time features, matured labels,
+chronological calibration window, validation cohort, and operating constraints.
+Because fraud is rare, selection uses validation average precision (PR-AUC), not
+raw accuracy. Thresholds and router capacity are also selected only on validation.
+
+The test rows receive scores for the later frozen benchmark, but this Notebook
+does not read or summarize their labels. Expanding-window out-of-fold scores are
+generated only for the selected model so later reviewer training never uses
+in-sample routing scores."""
+    _cell(notebook, "00a89a1d").source = '''subprocess.run([
+    sys.executable, '-m', 'fraud_detection.cli', 'train-baseline',
+    '--config', str(CONFIG), '--data', str(RAW), '--artifacts-dir', str(BASELINE),
+], check=True)
+metrics = json.loads((BASELINE / 'metrics.json').read_text())
+manifest = json.loads((BASELINE / 'split_manifest.json').read_text())
+candidate_table = pd.DataFrame(metrics['candidate_validation']).T
+candidate_columns = [
+    'average_precision', 'roc_auc', 'precision', 'recall', 'f1', 'accuracy',
+    'false_positive', 'false_negative', 'dollar_weighted_recall', 'brier_score',
+]
+print('Selected model:', metrics['selected_model'])
+print('Selection metric:', metrics['selection_metric'])
+display(candidate_table[candidate_columns].sort_values(
+    metrics['selection_metric'], ascending=False
+))
+display(pd.DataFrame(manifest).T)'''
+    _cell(notebook, "f708f561").source = '''routed = pd.read_parquet(BASELINE / 'review_predictions.parquet')
+validation_routed = routed.loc[routed['split'].eq('validation')].copy()
+assert len(validation_routed) == manifest['validation']['rows']
+display(pd.crosstab(validation_routed['route_action'], validation_routed['is_fraud'],
+                    rownames=['route'], colnames=['is_fraud'], margins=True))
+route_summary = validation_routed.groupby('route_action').agg(
+    rows=('transaction_id', 'size'),
+    fraud_rows=('is_fraud', 'sum'),
+    fraud_rate=('is_fraud', 'mean'),
+    value=('amount', 'sum'),
+).reindex(['allow', 'review', 'block'])
+display(route_summary)
+display(pd.Series(metrics['validation_routing'], name='validation routing'))
+print(
+    'Legitimate validation rows sent to Agent review:',
+    metrics['validation_routing']['legitimate_review_rows'],
+    '(review workload, not final false positives)'
+)
+print(
+    'Legitimate validation rows blocked upstream (false positives):',
+    metrics['validation_routing']['legitimate_block_rows']
+)'''
+
+    diagnostics_tag = "traditional-validation-diagnostics"
+    notebook.cells = [
+        cell
+        for cell in notebook.cells
+        if diagnostics_tag not in cell.metadata.get("tags", [])
+    ]
+    route_index = next(
+        index for index, cell in enumerate(notebook.cells) if cell.get("id") == "f708f561"
+    )
+    diagnostics_heading = nbf.v4.new_markdown_cell(
+        """## 4. Visual validation diagnostics
+
+These figures use validation only. Accuracy is shown because it is familiar, but
+it is not the selection metric: with roughly 3.5% fraud, an always-legitimate
+classifier can have high accuracy and still be useless. PR-AUC, fraud recall,
+false positives, and routed workload are the decision-relevant views."""
+    )
+    diagnostics_heading["id"] = "traditional-validation-heading"
+    diagnostics_heading.metadata["tags"] = [diagnostics_tag]
+    diagnostics_code = nbf.v4.new_code_cell(
+        '''from sklearn.metrics import precision_recall_curve
+
+comparison_metrics = ['average_precision', 'precision', 'recall', 'f1']
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+candidate_table[comparison_metrics].plot.bar(ax=axes[0], ylim=(0, 1))
+axes[0].set_title('Candidate performance on chronological validation')
+axes[0].set_xlabel('Model')
+axes[0].set_ylabel('Metric value')
+axes[0].tick_params(axis='x', rotation=20)
+axes[0].grid(axis='y', alpha=0.25)
+
+selected = metrics['validation']
+confusion = np.array([
+    [selected['true_negative'], selected['false_positive']],
+    [selected['false_negative'], selected['true_positive']],
+])
+image = axes[1].imshow(confusion, cmap='Blues')
+for row in range(2):
+    for column in range(2):
+        axes[1].text(column, row, f'{confusion[row, column]:,}',
+                     ha='center', va='center', color='black')
+axes[1].set_xticks([0, 1], ['Predicted legitimate', 'Predicted fraud'])
+axes[1].set_yticks([0, 1], ['Actually legitimate', 'Actually fraud'])
+axes[1].set_title(f"Selected model confusion matrix: {metrics['selected_model']}")
+fig.colorbar(image, ax=axes[1], fraction=0.046)
+plt.tight_layout()
+
+precision, recall, _ = precision_recall_curve(
+    validation_routed['is_fraud'], validation_routed['upstream_score']
+)
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+axes[0].plot(recall, precision, color='#4C78A8', linewidth=2)
+axes[0].axhline(validation_routed['is_fraud'].mean(), color='gray', linestyle='--',
+                label='Fraud prevalence')
+axes[0].set(title='Selected model precision-recall curve (validation)',
+            xlabel='Recall', ylabel='Precision', xlim=(0, 1), ylim=(0, 1))
+axes[0].legend()
+axes[0].grid(alpha=0.25)
+
+route_counts = pd.crosstab(
+    validation_routed['route_action'],
+    validation_routed['is_fraud'].map({0: 'Legitimate', 1: 'Fraud'}),
+).reindex(['allow', 'review', 'block'], fill_value=0)
+route_counts.plot.bar(stacked=True, ax=axes[1], color=['#72B7B2', '#E45756'])
+axes[1].set_title('Validation traffic and outcomes by route')
+axes[1].set_xlabel('Route action')
+axes[1].set_ylabel('Transactions')
+axes[1].tick_params(axis='x', rotation=0)
+axes[1].grid(axis='y', alpha=0.25)
+plt.tight_layout()'''
+    )
+    diagnostics_code["id"] = "traditional-validation-plots"
+    diagnostics_code.metadata["tags"] = [diagnostics_tag]
+    notebook.cells[route_index + 1 : route_index + 1] = [
+        diagnostics_heading,
+        diagnostics_code,
+    ]
+
     bundle_cell = _cell_containing(notebook, "BUNDLE_CONFIG = PROJECT_ROOT")
-    bundle_cell.source = bundle_cell.source.replace(
-        "configs/upstream/fraud_handbook_v1.yaml", "configs/upstream/ieee_cis_v1.yaml"
-    ).replace("upstream/fraud-handbook-upstream-v1", "upstream/ieee-cis-upstream-v1")
+    bundle_cell.source = '''from fraud_detection.upstream.bundle import load_bundle_config, sha256_file
+
+BUNDLE_CONFIG = PROJECT_ROOT / 'configs/upstream/ieee_cis_v1.yaml'
+BUNDLE_DIR = DRIVE_ROOT / 'upstream/ieee-cis-upstream-v1'
+bundle_config = load_bundle_config(BUNDLE_CONFIG)
+
+if (BUNDLE_DIR / 'upstream_bundle_manifest.json').exists():
+    existing_manifest = json.loads(
+        (BUNDLE_DIR / 'upstream_bundle_manifest.json').read_text(encoding='utf-8')
+    )
+    stale_files = []
+    for logical_name, relative_path in bundle_config['required_files'].items():
+        current_path = DRIVE_ROOT / relative_path
+        bundled_record = existing_manifest['files'].get(logical_name)
+        if (
+            bundled_record is None
+            or not current_path.is_file()
+            or sha256_file(current_path) != bundled_record['sha256']
+        ):
+            stale_files.append(logical_name)
+    if stale_files:
+        raise RuntimeError(
+            'The existing immutable bundle was built from different upstream artifacts: '
+            f'{stale_files}. Do not silently overwrite it. Archive/remove this unpublished '
+            'local bundle or create a new bundle ID, then rerun this cell.'
+        )
+    command = [
+        sys.executable, '-m', 'fraud_detection.cli', 'verify-upstream-bundle',
+        '--bundle-dir', str(BUNDLE_DIR),
+    ]
+else:
+    command = [
+        sys.executable, '-m', 'fraud_detection.cli', 'freeze-upstream-bundle',
+        '--config', str(BUNDLE_CONFIG), '--workspace-root', str(DRIVE_ROOT),
+        '--output-dir', str(BUNDLE_DIR),
+    ]
+
+result = subprocess.run(command, check=True, capture_output=True, text=True)
+bundle_result = json.loads(result.stdout)
+assert bundle_result['verified'] is True
+display(pd.DataFrame([bundle_result]))
+print('Agent-track input:', BUNDLE_DIR)'''
+    bundle_heading = _cell_containing(notebook, "Freeze the hand-off bundle")
+    bundle_heading.source = bundle_heading.source.replace("## 4.", "## 5.")
     notebook.cells[-1].source = """## Evidence boundary
 
 - The upstream model and review router are frozen before Agent/Qwen comparisons.
+- Candidate selection and every diagnostic above use validation, not final test.
+- Notebook 07 opens final test once and reports the exact `upstream_only` versus
+  Agent accuracy, precision, recall, false positives, false negatives, and value recall.
 - The split is chronological on the source-relative timeline.
 - Entity IDs are hashed masked-field proxies, not known people or merchants.
 - Production use still requires authorized in-domain data, recalibration, drift
@@ -518,9 +728,77 @@ it establishes reproducibility, not present-day production validity."""
     nbf.write(notebook, path)
 
 
+def harden_final_evaluation(root: Path) -> None:
+    path = root / "notebooks/07_frozen_evaluation.ipynb"
+    notebook = nbf.read(path, as_version=4)
+    _cell_containing(notebook, "## 4. Inspect").source = """## 4. Inspect and visualize end-to-end outcomes
+
+The primary table is `population`. It compares `upstream_only` and each composed
+Agent system on exactly the same full test population. `reviewer` metrics are
+conditional diagnostics and must not be presented as end-to-end performance.
+Accuracy is included for completeness, but fraud is imbalanced, so promotion is
+governed by recall/value recall, false positives, and the declared guardrails."""
+
+    plot_tag = "end-to-end-evaluation-plots"
+    notebook.cells = [
+        cell for cell in notebook.cells if plot_tag not in cell.metadata.get("tags", [])
+    ]
+    table_index = next(
+        index
+        for index, cell in enumerate(notebook.cells)
+        if "population_rows = {'upstream_only'" in cell.source
+    )
+    plot_heading = nbf.v4.new_markdown_cell(
+        """### Full-population lift and error counts
+
+The first chart compares quality metrics on a common 0–1 scale. The second shows
+the absolute false-positive and false-negative workload. A reviewer only adds
+value when the end-to-end system improves without violating harm/capacity gates."""
+    )
+    plot_heading["id"] = "end-to-end-evaluation-heading"
+    plot_heading.metadata["tags"] = [plot_tag]
+    plot_code = nbf.v4.new_code_cell(
+        '''import matplotlib.pyplot as plt
+
+population_table = pd.DataFrame(population_rows).T
+quality_metrics = ['accuracy', 'precision', 'recall', 'f1', 'dollar_weighted_recall']
+error_metrics = ['false_positive', 'false_negative']
+
+fig, axes = plt.subplots(1, 2, figsize=(15, 5))
+population_table[quality_metrics].plot.bar(ax=axes[0], ylim=(0, 1))
+axes[0].set_title('End-to-end quality on the frozen test population')
+axes[0].set_xlabel('System')
+axes[0].set_ylabel('Metric value')
+axes[0].tick_params(axis='x', rotation=20)
+axes[0].grid(axis='y', alpha=0.25)
+
+population_table[error_metrics].plot.bar(ax=axes[1], color=['#E45756', '#F2CF5B'])
+axes[1].set_title('Customer-impacting errors on the frozen test population')
+axes[1].set_xlabel('System')
+axes[1].set_ylabel('Transactions')
+axes[1].tick_params(axis='x', rotation=20)
+axes[1].grid(axis='y', alpha=0.25)
+plt.tight_layout()
+
+upstream = population_table.loc['upstream_only']
+lift_columns = [
+    'accuracy', 'precision', 'recall', 'f1', 'dollar_weighted_recall',
+    'false_positive', 'false_negative', 'legitimate_value_decline_rate',
+]
+lift_vs_upstream = population_table[lift_columns].subtract(upstream[lift_columns])
+display(lift_vs_upstream.drop(index='upstream_only'))'''
+    )
+    plot_code["id"] = "end-to-end-evaluation-plots"
+    plot_code.metadata["tags"] = [plot_tag]
+    notebook.cells[table_index + 1 : table_index + 1] = [plot_heading, plot_code]
+    nbf.validate(notebook)
+    nbf.write(notebook, path)
+
+
 def harden_dataset_notebooks(root: Path) -> None:
     harden_optional_ingestion(root / "notebooks/optional/01_prepare_main_dataset.ipynb")
     harden_downstream(root)
+    harden_final_evaluation(root)
     replacements = {
         "data/canonical/fraud-handbook-v1.parquet": "data/canonical/ieee-cis-vesta-v1.parquet",
         "data/canonical/fraud-handbook-v1.manifest.json": "data/canonical/ieee-cis-vesta-v1.manifest.json",

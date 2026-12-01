@@ -23,4 +23,7 @@ def test_upstream_block_cannot_be_reversed() -> None:
     review = pd.DataFrame({"transaction_id": ["reviewed"], "llm_block": [True]})
     result = combine_policy_decisions(population, review)
     assert result["final_block"].tolist() == [True, True, False]
-    assert evaluate_policy(result)["recall"] == 1.0
+    metrics = evaluate_policy(result)
+    assert metrics["recall"] == 1.0
+    assert metrics["accuracy"] == 1.0
+    assert metrics["false_positive_rate"] == 0.0

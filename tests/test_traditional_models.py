@@ -1,0 +1,67 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from fraud_detection.cli import _expanding_oof_scores
+from fraud_detection.models.traditional import (
+    DEFAULT_FEATURES,
+    SUPPORTED_MODEL_CANDIDATES,
+    build_baseline_pipeline,
+)
+
+
+def _training_frame(rows: int = 80) -> tuple[pd.DataFrame, np.ndarray]:
+    index = np.arange(rows)
+    data: dict[str, object] = {name: (index % 7).astype(float) for name in DEFAULT_FEATURES.numeric}
+    data.update(
+        {name: np.where(index % 2, "group-a", "group-b") for name in DEFAULT_FEATURES.categorical}
+    )
+    labels = (index % 5 == 0).astype(int)
+    return pd.DataFrame(data), labels
+
+
+@pytest.mark.parametrize("candidate_name", SUPPORTED_MODEL_CANDIDATES)
+def test_model_candidates_fit_and_score(candidate_name: str) -> None:
+    features, labels = _training_frame()
+    model = build_baseline_pipeline(
+        candidate_name=candidate_name,
+        max_iter=20,
+        random_forest_n_estimators=8,
+        random_forest_max_depth=4,
+        random_forest_min_samples_leaf=2,
+    )
+    model.fit(features, labels)
+    scores = model.predict_proba(features.iloc[:5])[:, 1]
+    assert scores.shape == (5,)
+    assert np.isfinite(scores).all()
+
+
+def test_unknown_model_candidate_is_rejected() -> None:
+    with pytest.raises(ValueError, match="Unsupported model candidate"):
+        build_baseline_pipeline(candidate_name="unknown")
+
+
+def test_expanding_oof_keeps_dataframe_chunks() -> None:
+    features, labels = _training_frame(rows=400)
+    event_time = pd.date_range("2025-01-01", periods=len(features), freq="min", tz="UTC")
+    features["transaction_id"] = [f"tx-{index}" for index in range(len(features))]
+    features["event_time"] = event_time
+    features["label_available_time"] = event_time
+    features["is_fraud"] = labels
+    model_config = {
+        "random_state": 2026,
+        "max_iter": 30,
+        "learning_rate": 0.05,
+        "max_leaf_nodes": 15,
+        "l2_regularization": 1.0,
+        "calibration_fraction": 0.15,
+    }
+    result = _expanding_oof_scores(
+        features,
+        model_config,
+        "logistic_regression",
+        n_chunks=4,
+    )
+    assert len(result) == 300
+    assert result["split"].eq("train_oof").all()
+    assert result["upstream_score"].between(0, 1).all()

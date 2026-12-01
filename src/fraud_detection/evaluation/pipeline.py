@@ -49,9 +49,11 @@ def evaluate_policy(decisions: pd.DataFrame) -> dict[str, Any]:
     recall = tp / (tp + fn) if tp + fn else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
     legitimate = y_true == 0
+    legitimate_count = int(tn + fp)
     legitimate_value = float(amounts[legitimate].sum())
     declined_legitimate_value = float(amounts[legitimate & (y_pred == 1)].sum())
     return {
+        "accuracy": float((tp + tn) / len(y_true)),
         "precision": float(precision),
         "recall": float(recall),
         "f1": float(f1),
@@ -59,6 +61,13 @@ def evaluate_policy(decisions: pd.DataFrame) -> dict[str, Any]:
         "block_rate": float(y_pred.mean()),
         "legitimate_value_decline_rate": (
             declined_legitimate_value / legitimate_value if legitimate_value else float("nan")
+        ),
+        "legitimate_transaction_decline_rate": (
+            float(fp / legitimate_count) if legitimate_count else float("nan")
+        ),
+        "specificity": float(tn / legitimate_count) if legitimate_count else float("nan"),
+        "false_positive_rate": (
+            float(fp / legitimate_count) if legitimate_count else float("nan")
         ),
         "true_positive": tp,
         "false_positive": fp,

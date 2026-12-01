@@ -44,10 +44,12 @@ def summarize_bootstrap(
     samples: pd.DataFrame,
     *,
     metrics: tuple[str, ...] = (
+        "accuracy",
         "precision",
         "recall",
         "f1",
         "dollar_weighted_recall",
+        "false_positive_rate",
         "legitimate_value_decline_rate",
     ),
 ) -> pd.DataFrame:

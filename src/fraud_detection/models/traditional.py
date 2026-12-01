@@ -5,11 +5,11 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 
 @dataclass(frozen=True)
@@ -48,6 +48,12 @@ DEFAULT_FEATURES = FeatureColumns(
     ),
 )
 
+SUPPORTED_MODEL_CANDIDATES = (
+    "logistic_regression",
+    "hist_gradient_boosting",
+    "random_forest",
+)
+
 
 def add_point_in_time_features(frame: pd.DataFrame) -> pd.DataFrame:
     result = frame.copy()
@@ -58,16 +64,28 @@ def add_point_in_time_features(frame: pd.DataFrame) -> pd.DataFrame:
 
 def build_baseline_pipeline(
     *,
+    candidate_name: str = "hist_gradient_boosting",
     random_state: int = 2026,
     max_iter: int = 500,
     learning_rate: float = 0.03,
     max_leaf_nodes: int = 31,
     l2_regularization: float = 1.0,
+    random_forest_n_estimators: int = 160,
+    random_forest_max_depth: int = 18,
+    random_forest_min_samples_leaf: int = 20,
     features: FeatureColumns = DEFAULT_FEATURES,
 ) -> Pipeline:
-    numeric_pipeline = Pipeline(
-        [("imputer", SimpleImputer(strategy="median", add_indicator=True))]
-    )
+    if candidate_name not in SUPPORTED_MODEL_CANDIDATES:
+        raise ValueError(
+            f"Unsupported model candidate {candidate_name!r}; "
+            f"choose one of {list(SUPPORTED_MODEL_CANDIDATES)}"
+        )
+    numeric_steps: list[tuple[str, object]] = [
+        ("imputer", SimpleImputer(strategy="median", add_indicator=True))
+    ]
+    if candidate_name == "logistic_regression":
+        numeric_steps.append(("scaler", StandardScaler()))
+    numeric_pipeline = Pipeline(numeric_steps)
     categorical_pipeline = Pipeline(
         [
             ("imputer", SimpleImputer(strategy="most_frequent")),
@@ -84,14 +102,31 @@ def build_baseline_pipeline(
         ],
         remainder="drop",
     )
-    classifier = HistGradientBoostingClassifier(
-        learning_rate=learning_rate,
-        max_iter=max_iter,
-        max_leaf_nodes=max_leaf_nodes,
-        l2_regularization=l2_regularization,
-        class_weight="balanced",
-        random_state=random_state,
-    )
+    if candidate_name == "logistic_regression":
+        classifier = LogisticRegression(
+            class_weight="balanced",
+            max_iter=max_iter,
+            random_state=random_state,
+        )
+    elif candidate_name == "random_forest":
+        classifier = RandomForestClassifier(
+            n_estimators=random_forest_n_estimators,
+            max_depth=random_forest_max_depth,
+            min_samples_leaf=random_forest_min_samples_leaf,
+            class_weight="balanced_subsample",
+            max_features="sqrt",
+            n_jobs=-1,
+            random_state=random_state,
+        )
+    else:
+        classifier = HistGradientBoostingClassifier(
+            learning_rate=learning_rate,
+            max_iter=max_iter,
+            max_leaf_nodes=max_leaf_nodes,
+            l2_regularization=l2_regularization,
+            class_weight="balanced",
+            random_state=random_state,
+        )
     return Pipeline([("preprocess", preprocessing), ("classifier", classifier)])
 
 

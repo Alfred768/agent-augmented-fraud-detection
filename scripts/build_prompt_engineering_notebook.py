@@ -593,9 +593,13 @@ subprocess.run(command, check=True)
 scorecard = json.loads(report_path.read_text())
 print('Scorecard:', report_path)
 print('Test access log:', BENCHMARK_DIR / 'test_access_log.jsonl')"""
-    notebook.cells[10].source = """## 4. Inspect population outcomes and operational diagnostics
+    notebook.cells[10].source = """## 4. Inspect and visualize end-to-end outcomes
 
-The primary table is `population`. `reviewer` metrics are conditional diagnostics and must not be presented as end-to-end performance. A system fails if any declared gate is false, even when its primary score improves."""
+The primary table is `population`. It compares `upstream_only` and each composed
+Agent system on exactly the same full test population. `reviewer` metrics are
+conditional diagnostics and must not be presented as end-to-end performance.
+Accuracy is included for completeness, but fraud is imbalanced, so promotion is
+governed by recall/value recall, false positives, and the declared guardrails."""
     notebook.cells[11].source = """population_rows = {'upstream_only': scorecard['upstream_only']}
 conditional_rows = {}
 serving_rows = {}
@@ -621,6 +625,59 @@ print('Final scorecard:', report_path)"""
     notebook.cells[14].source = """## Interpretation gate
 
 The LLM layer passes only if it improves the predeclared full-population objective and every customer-harm, review-volume, format, token, and declared serving guardrail passes. Read the paired lift interval as well as the point estimate. If no reviewer passes, preserving `upstream_only` is a valid result—not a failed reproduction."""
+
+    plot_tag = "end-to-end-evaluation-plots"
+    notebook.cells = [
+        cell for cell in notebook.cells if plot_tag not in cell.metadata.get("tags", [])
+    ]
+    table_index = next(
+        index
+        for index, cell in enumerate(notebook.cells)
+        if "population_rows = {'upstream_only'" in cell.source
+    )
+    plot_heading = nbf.v4.new_markdown_cell(
+        """### Full-population lift and error counts
+
+The first chart compares quality metrics on a common 0–1 scale. The second shows
+the absolute false-positive and false-negative workload. A reviewer only adds
+value when the end-to-end system improves without violating harm/capacity gates."""
+    )
+    plot_heading["id"] = "end-to-end-evaluation-heading"
+    plot_heading.metadata["tags"] = [plot_tag]
+    plot_code = nbf.v4.new_code_cell(
+        '''import matplotlib.pyplot as plt
+
+population_table = pd.DataFrame(population_rows).T
+quality_metrics = ['accuracy', 'precision', 'recall', 'f1', 'dollar_weighted_recall']
+error_metrics = ['false_positive', 'false_negative']
+
+fig, axes = plt.subplots(1, 2, figsize=(15, 5))
+population_table[quality_metrics].plot.bar(ax=axes[0], ylim=(0, 1))
+axes[0].set_title('End-to-end quality on the frozen test population')
+axes[0].set_xlabel('System')
+axes[0].set_ylabel('Metric value')
+axes[0].tick_params(axis='x', rotation=20)
+axes[0].grid(axis='y', alpha=0.25)
+
+population_table[error_metrics].plot.bar(ax=axes[1], color=['#E45756', '#F2CF5B'])
+axes[1].set_title('Customer-impacting errors on the frozen test population')
+axes[1].set_xlabel('System')
+axes[1].set_ylabel('Transactions')
+axes[1].tick_params(axis='x', rotation=20)
+axes[1].grid(axis='y', alpha=0.25)
+plt.tight_layout()
+
+upstream = population_table.loc['upstream_only']
+lift_columns = [
+    'accuracy', 'precision', 'recall', 'f1', 'dollar_weighted_recall',
+    'false_positive', 'false_negative', 'legitimate_value_decline_rate',
+]
+lift_vs_upstream = population_table[lift_columns].subtract(upstream[lift_columns])
+display(lift_vs_upstream.drop(index='upstream_only'))'''
+    )
+    plot_code["id"] = "end-to-end-evaluation-plots"
+    plot_code.metadata["tags"] = [plot_tag]
+    notebook.cells[table_index + 1 : table_index + 1] = [plot_heading, plot_code]
     nbf.write(notebook, path)
 
 

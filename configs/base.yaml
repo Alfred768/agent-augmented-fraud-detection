@@ -18,6 +18,8 @@ split:
   test_fraction: 0.15
 
 model:
+  candidates: [logistic_regression, hist_gradient_boosting, random_forest]
+  selection_metric: average_precision
   threshold_objective: dollar_recall_under_constraints
   maximum_legitimate_value_decline_rate: 0.01
   minimum_precision: 0.20
@@ -27,6 +29,9 @@ model:
   learning_rate: 0.03
   max_leaf_nodes: 31
   l2_regularization: 1.0
+  random_forest_n_estimators: 160
+  random_forest_max_depth: 18
+  random_forest_min_samples_leaf: 20
 
 router:
   block_threshold_candidates: [0.70, 0.80, 0.90, 0.95]

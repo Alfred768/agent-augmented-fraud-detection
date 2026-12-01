@@ -38,8 +38,10 @@ def evaluate_scores(
     amounts = np.asarray(amounts, dtype=float)
     y_pred = (scores >= threshold).astype(int)
     tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    legitimate_count = int(tn + fp)
     metrics: dict[str, Any] = {
         "threshold": float(threshold),
+        "accuracy": float((tp + tn) / len(y_true)),
         "precision": float(precision_score(y_true, y_pred, zero_division=0)),
         "recall": float(recall_score(y_true, y_pred, zero_division=0)),
         "f1": float(f1_score(y_true, y_pred, zero_division=0)),
@@ -52,6 +54,10 @@ def evaluate_scores(
         "true_positive": int(tp),
         "predicted_positive_rate": float(y_pred.mean()),
         "fraud_prevalence": float(y_true.mean()),
+        "specificity": float(tn / legitimate_count) if legitimate_count else float("nan"),
+        "false_positive_rate": (
+            float(fp / legitimate_count) if legitimate_count else float("nan")
+        ),
     }
     legitimate = y_true == 0
     legitimate_value = float(amounts[legitimate].sum())

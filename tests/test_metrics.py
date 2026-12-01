@@ -25,6 +25,9 @@ def test_evaluation_reports_confusion_counts() -> None:
     assert metrics["false_negative"] == 1
     assert metrics["false_positive"] == 1
     assert metrics["true_negative"] == 1
+    assert metrics["accuracy"] == 0.5
+    assert metrics["specificity"] == 0.5
+    assert metrics["false_positive_rate"] == 0.5
 
 
 def test_operating_threshold_respects_legitimate_value_constraint() -> None:

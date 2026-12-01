@@ -32,6 +32,7 @@ from fraud_detection.evaluation.metrics import (
 from fraud_detection.features.temporal import build_temporal_features, chronological_split
 from fraud_detection.models.traditional import (
     DEFAULT_FEATURES,
+    SUPPORTED_MODEL_CANDIDATES,
     add_point_in_time_features,
     build_baseline_pipeline,
     fit_platt_calibrator,
@@ -133,19 +134,28 @@ def _split_manifest(split: Any) -> dict[str, Any]:
     return manifest
 
 
-def _make_model(model_config: dict[str, Any]):
+def _make_model(model_config: dict[str, Any], candidate_name: str):
     return build_baseline_pipeline(
+        candidate_name=candidate_name,
         random_state=int(model_config["random_state"]),
         max_iter=int(model_config["max_iter"]),
         learning_rate=float(model_config["learning_rate"]),
         max_leaf_nodes=int(model_config["max_leaf_nodes"]),
         l2_regularization=float(model_config["l2_regularization"]),
+        random_forest_n_estimators=int(
+            model_config.get("random_forest_n_estimators", 160)
+        ),
+        random_forest_max_depth=int(model_config.get("random_forest_max_depth", 18)),
+        random_forest_min_samples_leaf=int(
+            model_config.get("random_forest_min_samples_leaf", 20)
+        ),
     )
 
 
 def _fit_temporally_calibrated_model(
     frame: pd.DataFrame,
     model_config: dict[str, Any],
+    candidate_name: str,
 ):
     ordered = frame.sort_values(["event_time", "transaction_id"]).reset_index(drop=True)
     fraction = float(model_config.get("calibration_fraction", 0.15))
@@ -154,7 +164,7 @@ def _fit_temporally_calibrated_model(
     calibration_frame = ordered.iloc[cut:]
     if fit_frame["is_fraud"].nunique() != 2:
         raise ValueError("Model-fit window must contain both classes")
-    model = _make_model(model_config)
+    model = _make_model(model_config, candidate_name)
     model.fit(fit_frame[DEFAULT_FEATURES.all], fit_frame["is_fraud"])
     return fit_platt_calibrator(model, calibration_frame)
 
@@ -162,10 +172,12 @@ def _fit_temporally_calibrated_model(
 def _expanding_oof_scores(
     train: pd.DataFrame,
     model_config: dict[str, Any],
+    candidate_name: str,
     n_chunks: int = 4,
 ) -> pd.DataFrame:
     """Score later training chunks using models fitted only on earlier matured rows."""
-    chunks = [chunk.copy() for chunk in np.array_split(train, n_chunks) if len(chunk)]
+    row_chunks = np.array_split(np.arange(len(train)), n_chunks)
+    chunks = [train.iloc[rows].copy() for rows in row_chunks if len(rows)]
     scored: list[pd.DataFrame] = []
     for index in range(1, len(chunks)):
         prediction_chunk = chunks[index]
@@ -177,7 +189,9 @@ def _expanding_oof_scores(
         if len(fit_frame) < 100 or fit_frame["is_fraud"].nunique() < 2:
             continue
         try:
-            fold_model = _fit_temporally_calibrated_model(fit_frame, model_config)
+            fold_model = _fit_temporally_calibrated_model(
+                fit_frame, model_config, candidate_name
+            )
         except ValueError:
             # Early folds can be too small for a separate calibration window. Skip them rather
             # than mixing future rows or emitting scores on an incompatible scale.
@@ -191,6 +205,51 @@ def _expanding_oof_scores(
     if not scored:
         raise RuntimeError("Unable to generate out-of-fold scores; increase the training data size")
     return pd.concat(scored, ignore_index=True)
+
+
+def _select_threshold(
+    model_config: dict[str, Any],
+    labels: np.ndarray,
+    scores: np.ndarray,
+    amounts: np.ndarray,
+) -> float:
+    if model_config.get("threshold_objective") == "f1":
+        return select_f1_threshold(labels, scores)
+    return select_operating_threshold(
+        labels,
+        scores,
+        amounts,
+        max_legitimate_value_decline_rate=float(
+            model_config["maximum_legitimate_value_decline_rate"]
+        ),
+        min_precision=float(model_config["minimum_precision"]),
+    )
+
+
+def _routing_diagnostics(frame: pd.DataFrame) -> dict[str, Any]:
+    actions = frame["route_action"].astype(str)
+    labels = frame["is_fraud"].astype(int)
+    legitimate = labels.eq(0)
+    fraud = labels.eq(1)
+    reviewed = actions.eq("review")
+    blocked = actions.eq("block")
+    allowed = actions.eq("allow")
+    legitimate_rows = int(legitimate.sum())
+    return {
+        "rows": len(frame),
+        "route_counts": actions.value_counts().to_dict(),
+        "review_rate": float(reviewed.mean()),
+        "upstream_block_rate": float(blocked.mean()),
+        "legitimate_review_rows": int((reviewed & legitimate).sum()),
+        "legitimate_review_rate": (
+            float((reviewed & legitimate).sum() / legitimate_rows)
+            if legitimate_rows
+            else float("nan")
+        ),
+        "fraud_review_rows": int((reviewed & fraud).sum()),
+        "legitimate_block_rows": int((blocked & legitimate).sum()),
+        "fraud_allowed_rows": int((allowed & fraud).sum()),
+    }
 
 
 def command_train_baseline(args: argparse.Namespace) -> None:
@@ -212,29 +271,52 @@ def command_train_baseline(args: argparse.Namespace) -> None:
         train = train.loc[label_time <= validation_start].copy()
 
     model_config = config["model"]
-    oof_predictions = _expanding_oof_scores(split.train, model_config)
-    model = _fit_temporally_calibrated_model(train, model_config)
-
-    validation_scores = predict_fraud_probability(model, split.validation[DEFAULT_FEATURES.all])
-    if model_config.get("threshold_objective") == "f1":
-        threshold = select_f1_threshold(
-            split.validation["is_fraud"].to_numpy(), validation_scores
+    candidate_names = list(
+        model_config.get("candidates", ["hist_gradient_boosting"])
+    )
+    if not candidate_names or len(candidate_names) != len(set(candidate_names)):
+        raise ValueError("model.candidates must be a non-empty list of unique names")
+    unknown_candidates = set(candidate_names) - set(SUPPORTED_MODEL_CANDIDATES)
+    if unknown_candidates:
+        raise ValueError(f"Unsupported model candidates: {sorted(unknown_candidates)}")
+    selection_metric = str(model_config.get("selection_metric", "average_precision"))
+    validation_labels = split.validation["is_fraud"].to_numpy()
+    validation_amounts = split.validation["amount"].to_numpy()
+    candidate_scores: dict[str, np.ndarray] = {}
+    candidate_thresholds: dict[str, float] = {}
+    candidate_metrics: dict[str, dict[str, Any]] = {}
+    best_candidate: tuple[tuple[float, float, float], str, Any] | None = None
+    for candidate_name in candidate_names:
+        candidate_model = _fit_temporally_calibrated_model(
+            train, model_config, candidate_name
         )
-    else:
-        threshold = select_operating_threshold(
-            split.validation["is_fraud"].to_numpy(),
-            validation_scores,
-            split.validation["amount"].to_numpy(),
-            max_legitimate_value_decline_rate=float(
-                model_config["maximum_legitimate_value_decline_rate"]
-            ),
-            min_precision=float(model_config["minimum_precision"]),
+        scores = predict_fraud_probability(
+            candidate_model, split.validation[DEFAULT_FEATURES.all]
         )
-    validation_metrics = evaluate_scores(
-        split.validation["is_fraud"].to_numpy(),
-        validation_scores,
-        split.validation["amount"].to_numpy(),
-        threshold,
+        candidate_threshold = _select_threshold(
+            model_config, validation_labels, scores, validation_amounts
+        )
+        candidate_scores[candidate_name] = scores
+        candidate_thresholds[candidate_name] = candidate_threshold
+        candidate_metrics[candidate_name] = evaluate_scores(
+            validation_labels, scores, validation_amounts, candidate_threshold
+        )
+        if selection_metric not in candidate_metrics[candidate_name]:
+            raise ValueError(f"Unknown model selection metric: {selection_metric}")
+        objective = (
+            float(candidate_metrics[candidate_name][selection_metric]),
+            float(candidate_metrics[candidate_name]["dollar_weighted_recall"]),
+            -float(candidate_metrics[candidate_name]["brier_score"]),
+        )
+        if best_candidate is None or objective > best_candidate[0]:
+            best_candidate = (objective, candidate_name, candidate_model)
+    assert best_candidate is not None
+    _, selected_model, model = best_candidate
+    validation_scores = candidate_scores[selected_model]
+    threshold = candidate_thresholds[selected_model]
+    validation_metrics = candidate_metrics[selected_model]
+    oof_predictions = _expanding_oof_scores(
+        split.train, model_config, selected_model
     )
     test_scores = predict_fraud_probability(model, split.test[DEFAULT_FEATURES.all])
 
@@ -266,6 +348,9 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     )
     review_predictions["route_action"] = router.apply(review_predictions)
     predictions = review_predictions.loc[review_predictions["split"] == "test"].copy()
+    validation_routed = review_predictions.loc[
+        review_predictions["split"] == "validation"
+    ].copy()
 
     artifacts = Path(args.artifacts_dir)
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -311,8 +396,12 @@ def command_train_baseline(args: argparse.Namespace) -> None:
         json.dumps(router_report, indent=2), encoding="utf-8"
     )
     results = {
+        "selected_model": selected_model,
+        "selection_metric": selection_metric,
+        "candidate_validation": candidate_metrics,
         "validation": validation_metrics,
         "operating_threshold": threshold,
+        "validation_routing": _routing_diagnostics(validation_routed),
         "route_distribution": predictions["route_action"].value_counts(normalize=True).to_dict(),
         "review_training_rows": int(
             (
@@ -327,6 +416,9 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     artifact_manifest = {
         "model_sha256": _sha256(model_path),
         "feature_columns": DEFAULT_FEATURES.all,
+        "model_candidates": candidate_names,
+        "selected_model": selected_model,
+        "selection_metric": selection_metric,
         "operating_threshold": threshold,
         "router_policy": asdict(selection.policy),
         "configuration_sha256": hashlib.sha256(
