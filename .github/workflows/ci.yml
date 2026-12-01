@@ -20,5 +20,6 @@ jobs:
       - name: Test
         run: pytest -q
       - name: Validate notebook JSON
-        run: python -m json.tool notebooks/00_colab_setup.ipynb >/dev/null && python -m json.tool notebooks/01_traditional_fraud.ipynb >/dev/null && python -m json.tool notebooks/02_routing_and_prompts.ipynb >/dev/null && python -m json.tool notebooks/03_qwen_sft.ipynb >/dev/null && python -m json.tool notebooks/04_rlvr_grpo.ipynb >/dev/null && python -m json.tool notebooks/05_end_to_end.ipynb >/dev/null
-
+        run: |
+          find notebooks -name '*.ipynb' -print0 |
+            xargs -0 -n1 python -m json.tool >/dev/null
