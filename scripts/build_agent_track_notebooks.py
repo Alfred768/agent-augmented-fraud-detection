@@ -9,8 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import nbformat as nbf
-
 from colab_bootstrap import normalize_all
+from harden_dataset_notebooks import harden_dataset_notebooks
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOKS = ROOT / "notebooks"
@@ -65,7 +65,7 @@ built, use the two notebooks under `notebooks/optional/`.
             """
 ## References, input, and expected result
 
-**Project contract:** [upstream bundle specification](../configs/upstream/fraud_handbook_v1.yaml),
+**Project contract:** [upstream bundle specification](../configs/upstream/ieee_cis_v1.yaml),
 [bundle implementation](../src/fraud_detection/upstream/bundle.py), and
 [Coinbase reproduction boundary](../docs/coinbase-reproduction-contract.md).
 
@@ -73,7 +73,7 @@ built, use the two notebooks under `notebooks/optional/`.
 for the public traditional baseline and [MLRun fraud demo](https://github.com/mlrun/demo-fraud)
 for a production-shaped feature/serving reference. Neither is Coinbase's private model.
 
-**Input:** a directory named `fraud-handbook-upstream-v1` copied to the project
+**Input:** a private directory named `ieee-cis-upstream-v1` copied to the project
 folder on Google Drive. Until a checksum-pinned release asset is published, create
 it once with [OPTIONAL 01](optional/01_prepare_main_dataset.ipynb) and
 [OPTIONAL 02](optional/02_traditional_fraud.ipynb). The project deliberately does
@@ -109,8 +109,8 @@ import yaml
 
 PROJECT_ROOT = Path('/content/agent-augmented-fraud-detection')
 DRIVE_ROOT = Path('/content/drive/MyDrive/fraud-detection-reproduction')
-CONFIG = PROJECT_ROOT / 'configs/upstream/fraud_handbook_v1.yaml'
-BUNDLE_DIR = DRIVE_ROOT / 'upstream/fraud-handbook-upstream-v1'
+CONFIG = PROJECT_ROOT / 'configs/upstream/ieee_cis_v1.yaml'
+BUNDLE_DIR = DRIVE_ROOT / 'upstream/ieee-cis-upstream-v1'
 
 assert (PROJECT_ROOT / 'pyproject.toml').exists(), 'Repository bootstrap failed.'
 subprocess.run([sys.executable, '-m', 'pip', 'install', str(PROJECT_ROOT)], check=True)
@@ -345,8 +345,8 @@ does not retrain this model.
         ),
         code(
             """
-BUNDLE_CONFIG = PROJECT_ROOT / 'configs/upstream/fraud_handbook_v1.yaml'
-BUNDLE_DIR = DRIVE_ROOT / 'upstream/fraud-handbook-upstream-v1'
+BUNDLE_CONFIG = PROJECT_ROOT / 'configs/upstream/ieee_cis_v1.yaml'
+BUNDLE_DIR = DRIVE_ROOT / 'upstream/ieee-cis-upstream-v1'
 
 if (BUNDLE_DIR / 'upstream_bundle_manifest.json').exists():
     command = [
@@ -644,3 +644,4 @@ if __name__ == "__main__":
     update_sft_dpo_notebook()
     update_later_notebooks()
     normalize_all(ROOT)
+    harden_dataset_notebooks(ROOT)

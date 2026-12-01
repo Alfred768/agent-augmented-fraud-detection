@@ -7,7 +7,6 @@ from pathlib import Path
 
 import nbformat as nbf
 
-
 REPO_URL = "https://github.com/Alfred768/agent-augmented-fraud-detection.git"
 COLAB_PROJECT_ROOT = "/content/agent-augmented-fraud-detection"
 DRIVE_WORKSPACE_ROOT = "/content/drive/MyDrive/fraud-detection-reproduction"

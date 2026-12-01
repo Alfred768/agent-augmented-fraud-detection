@@ -6,7 +6,6 @@ from pathlib import Path
 from textwrap import indent
 
 import nbformat as nbf
-
 from colab_bootstrap import normalize_all
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,7 +92,7 @@ from fraud_detection.evaluation.prompt_experiments import (
 CONFIG = PROJECT_ROOT / 'configs/base.yaml'
 VARIANT_REGISTRY = PROJECT_ROOT / 'configs/prompt/experiment_variants.yaml'
 GATE_CONFIG = PROJECT_ROOT / 'configs/prompt/promotion_gates.yaml'
-CANONICAL_DATA = DRIVE_ROOT / 'data/canonical/fraud-handbook-v1.parquet'
+CANONICAL_DATA = DRIVE_ROOT / 'data/canonical/ieee-cis-vesta-v1.parquet'
 BASELINE = DRIVE_ROOT / 'artifacts/traditional/public'
 PREDICTIONS = BASELINE / 'review_predictions.parquet'
 PROMPT_DIR = DRIVE_ROOT / 'data/processed/prompt-variants'
@@ -499,7 +498,7 @@ DRIVE_ROOT = Path('/content/drive/MyDrive/fraud-detection-reproduction')
 subprocess.run([sys.executable, '-m', 'pip', 'install', str(PROJECT_ROOT)], check=True)
 
 BASELINE = DRIVE_ROOT / 'artifacts/traditional/public'
-CANONICAL_DATA = DRIVE_ROOT / 'data/canonical/fraud-handbook-v1.parquet'
+CANONICAL_DATA = DRIVE_ROOT / 'data/canonical/ieee-cis-vesta-v1.parquet'
 BENCHMARK_DIR = DRIVE_ROOT / 'artifacts/benchmark/contextual-fraud-review-v1'
 verification = subprocess.run([
     sys.executable, '-m', 'fraud_detection.cli', 'verify-benchmark',

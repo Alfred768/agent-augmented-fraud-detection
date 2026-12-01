@@ -14,17 +14,19 @@ objective:
   label_time_rule: labels must be mature at the time they are used for fitting or selection
 
 dataset:
-  dataset_id: fraud-handbook-simulated-v1
-  config_path: configs/datasets/fraud_handbook.yaml
-  expected_rows: 1754155
-  expected_fraud_rows: 14681
-  expected_start: "2018-04-01"
-  expected_end: "2018-09-30"
+  dataset_id: ieee-cis-vesta-real-v1
+  config_path: configs/datasets/ieee_cis.yaml
+  expected_rows: 590540
+  expected_fraud_rows: 20663
+  # Pseudo-calendar bounds produced from the declared origin plus TransactionDT.
+  expected_start: "2018-01-02"
+  expected_end: "2018-07-02"
   assumed_label_delay_days: 30
   limitations:
-    - synthetic card-present-like stream rather than Coinbase guest checkout
-    - no native payment-method, destination, device, or identity attributes
-    - public labels are immediate; this project simulates a 30-day label delay
+    - historical anonymized Vesta e-commerce data rather than current deployment traffic
+    - TransactionDT has an undisclosed origin; calendar timestamps are project pseudo-times
+    - masked card/address hashes are entity proxies, not verified customer identities
+    - public labels have no disclosed maturation time; this project assumes a 30-day delay
 
 cohort:
   source_splits: [validation, test]

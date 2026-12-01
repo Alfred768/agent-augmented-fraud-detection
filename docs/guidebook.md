@@ -136,17 +136,18 @@ This repository's service schema is in `src/fraud_detection/serving/schemas.py`;
 
 ### 4.3 Main dataset and optional robustness datasets
 
-The canonical course uses one fixed input: the complete 183-day Fraud Detection
-Handbook simulator snapshot pinned in `configs/datasets/fraud_handbook.yaml`.
-The two optional foundation notebooks download, convert, and model that snapshot,
+The canonical course uses one fixed input: the labeled IEEE-CIS/Vesta snapshot
+pinned in `configs/datasets/ieee_cis.yaml`. Its rows are anonymized real-world
+e-commerce transactions, not simulator output. The two optional foundation
+notebooks privately download, convert, and model that snapshot,
 then freeze an upstream bundle. The default Agent track starts by verifying that
 bundle in notebook 01; it does not ask the reader to choose a source, rename
 columns, or retrain the traditional model.
 
-After completing the canonical result, use PaySim for a mobile-money stress test,
-IEEE-CIS for high-dimensional anonymized stress testing, and BAF for tabular
-drift/fairness tests. Each extension requires its own adapter and separate run
-identity. It must not silently replace the Handbook data in the main scorecard.
+After completing the canonical result, use PaySim only as a synthetic mobile-money
+stress test, the Fraud Detection Handbook only as a teaching fixture, and BAF for
+tabular drift/fairness tests. Each extension requires its own adapter and separate
+run identity. It must not silently replace IEEE-CIS in the main scorecard.
 
 None of these datasets is Coinbase Onramp data. The 30-day Handbook label delay
 and static context fields are explicit project assumptions.

@@ -33,7 +33,7 @@ Mount Drive or attach equivalent durable object storage:
 
 ```text
 fraud-detection-reproduction/
-  upstream/fraud-handbook-upstream-v1/
+  upstream/ieee-cis-upstream-v1/
   data/
     raw/<source>/<snapshot>/
     canonical/<schema-version>/

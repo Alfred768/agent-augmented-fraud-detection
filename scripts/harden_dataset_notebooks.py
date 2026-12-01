@@ -1,0 +1,395 @@
+"""Keep the Colab data path pinned to the real-world IEEE-CIS/Vesta dataset."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import nbformat as nbf
+
+
+def _cell(notebook, cell_id: str):
+    return next(cell for cell in notebook.cells if cell.get("id") == cell_id)
+
+
+def _cell_containing(notebook, marker: str):
+    return next(cell for cell in notebook.cells if marker in cell.source)
+
+
+def harden_optional_ingestion(path: Path) -> None:
+    notebook = nbf.read(path, as_version=4)
+    _cell(notebook, "title").source = """# OPTIONAL 01 — Prepare the real-world IEEE-CIS/Vesta dataset
+
+**Outcome:** privately download the labeled IEEE-CIS fraud-detection training data,
+verify the exact files, convert them into the project schema, and save a canonical
+Parquet snapshot plus provenance manifest to your Google Drive.
+
+The rows came from Vesta's real-world e-commerce transactions, but the public data
+is historical and anonymized. It is useful for realistic research; it is not a
+substitute for retraining and validating on the production population where a
+model will actually be deployed."""
+    _cell(notebook, "run-contract").source = """## Source, access, and expected result
+
+**Authority:** the official [IEEE-CIS competition page](https://www.kaggle.com/competitions/ieee-fraud-detection/overview)
+describes the source as Vesta's real-world e-commerce transactions. Access is
+subject to the [competition rules](https://www.kaggle.com/competitions/ieee-fraud-detection/rules).
+
+Before running, join/accept the competition rules and add `KAGGLE_USERNAME` and
+`KAGGLE_KEY` to Colab Secrets. The notebook downloads only the two labeled train
+files. It never publishes raw rows, the canonical Parquet, or the frozen bundle.
+
+**Expected result:** 590,540 transactions, 20,663 fraud labels, and the private
+Drive files `ieee-cis-vesta-v1.parquet` and
+`ieee-cis-vesta-v1.manifest.json`. Every count, file size, SHA-256, and timeline
+bound is checked before output is accepted."""
+    _cell(notebook, "goal").source = """## What this conversion does
+
+`TransactionDT` is a relative offset, not a disclosed calendar timestamp. The
+adapter applies a declared pseudo-origin only to preserve order and time gaps.
+Masked card/address combinations are hashed into entity proxies; they are not
+verified customer or merchant identities. A 30-day label delay is an explicit
+modeling assumption rather than source truth."""
+    _cell(notebook, "setup-heading").source = """## Setup
+
+This Notebook is independently runnable in a fresh Colab session. It mounts Drive,
+clones or updates the repository, installs the data dependency, and creates all
+required directories."""
+
+    setup = _cell(notebook, "setup").source
+    setup = setup.replace("f'{PROJECT_ROOT}[dev]'", "f'{PROJECT_ROOT}[dev,data]'")
+    setup = setup[: setup.index("import datetime as dt", setup.index("# --- Colab bootstrap: end ---"))] + '''import datetime as dt
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import pandas as pd
+import yaml
+
+DATASET_CONFIG_PATH = PROJECT_ROOT / 'configs/datasets/ieee_cis.yaml'
+dataset_config = yaml.safe_load(DATASET_CONFIG_PATH.read_text(encoding='utf-8'))
+source_config = dataset_config['source']
+canonical_config = dataset_config['canonicalization']
+path_config = dataset_config['paths_relative_to_drive_root']
+RAW_DIR = DRIVE_ROOT / path_config['raw_directory']
+CANONICAL_PATH = DRIVE_ROOT / path_config['canonical_file']
+MANIFEST_PATH = DRIVE_ROOT / path_config['manifest_file']
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+CANONICAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+print('Dataset:', dataset_config['dataset_id'])
+print('Private raw directory:', RAW_DIR)
+print('Canonical output:', CANONICAL_PATH)
+'''
+    _cell(notebook, "setup").source = setup
+
+    _cell(notebook, "source-contract-heading").source = """## Step 1 — Inspect the frozen source contract
+
+This checked-in configuration pins the two authorized Kaggle files and documents
+all transformations and known limitations."""
+    _cell(notebook, "inspect-config").source = """display(pd.DataFrame([
+    {'file': name, **contract}
+    for name, contract in source_config['labeled_files'].items()
+]))
+print(json.dumps({
+    'dataset_id': dataset_config['dataset_id'],
+    'source_kind': source_config['kind'],
+    'contains_real_transactions': source_config['contains_real_transactions'],
+    'provider': source_config['provider'],
+    'redistribution_policy': source_config['redistribution_policy'],
+    'limitations': source_config['limitations'],
+}, indent=2))
+assert source_config['contains_real_transactions'] is True"""
+    _cell(notebook, "download-heading").source = """## Step 2 — Authenticate, download, and verify
+
+The credentials are read from Colab Secrets and placed only in this runtime's
+environment. If Kaggle returns 403, accept the competition rules in your browser
+and retry. Existing verified files are reused."""
+    _cell(notebook, "download-data").source = '''from google.colab import userdata
+
+
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open('rb') as handle:
+        for chunk in iter(lambda: handle.read(chunk_size), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_file(path: Path, contract: dict) -> dict:
+    if not path.exists():
+        raise FileNotFoundError(path)
+    actual = {'bytes': path.stat().st_size, 'sha256': sha256_file(path)}
+    if actual['bytes'] != int(contract['bytes']) or actual['sha256'] != contract['sha256']:
+        raise ValueError(f'Integrity mismatch for {path.name}: {actual}')
+    return actual
+
+
+try:
+    kaggle_username = userdata.get('KAGGLE_USERNAME')
+    kaggle_key = userdata.get('KAGGLE_KEY')
+    if not kaggle_username or not kaggle_key:
+        raise ValueError('Kaggle secret is empty')
+    os.environ['KAGGLE_USERNAME'] = kaggle_username
+    os.environ['KAGGLE_KEY'] = kaggle_key
+except Exception as exc:
+    raise RuntimeError(
+        'Add KAGGLE_USERNAME and KAGGLE_KEY to Colab Secrets, allow notebook access, '
+        'and accept the IEEE-CIS competition rules.'
+    ) from exc
+
+for file_name, contract in source_config['labeled_files'].items():
+    destination = RAW_DIR / file_name
+    try:
+        verification = verify_file(destination, contract)
+    except (FileNotFoundError, ValueError):
+        archive = RAW_DIR / f'{file_name}.zip'
+        if archive.exists():
+            archive.unlink()
+        subprocess.run([
+            sys.executable, '-m', 'kaggle', 'competitions', 'download',
+            '-c', source_config['competition'], '-f', file_name, '-p', str(RAW_DIR),
+        ], check=True)
+        with zipfile.ZipFile(archive) as bundle:
+            if bundle.namelist() != [file_name]:
+                raise ValueError(f'Unexpected archive members: {bundle.namelist()}')
+            bundle.extract(file_name, RAW_DIR)
+        archive.unlink()
+        verification = verify_file(destination, contract)
+    print('Verified', file_name, verification)
+
+raw_file_manifest = pd.DataFrame([
+    {'file': name, 'path': str(RAW_DIR / name), **verify_file(RAW_DIR / name, contract)}
+    for name, contract in source_config['labeled_files'].items()
+])
+display(raw_file_manifest)'''
+    _cell(notebook, "native-load-heading").source = """## Step 3 — Load only the required columns and validate the native tables
+
+The transaction table owns the label and amount; the optional identity table is
+left-joined on `TransactionID`. Exact source counts and timeline bounds are gates,
+not informational prints."""
+    _cell(notebook, "load-native").source = '''tx_columns = canonical_config['transaction_columns']
+identity_columns = canonical_config['identity_columns']
+transactions = pd.read_csv(RAW_DIR / 'train_transaction.csv', usecols=tx_columns)
+identities = pd.read_csv(RAW_DIR / 'train_identity.csv', usecols=identity_columns)
+
+tx_contract = source_config['labeled_files']['train_transaction.csv']
+id_contract = source_config['labeled_files']['train_identity.csv']
+assert len(transactions) == int(tx_contract['rows'])
+assert len(identities) == int(id_contract['rows'])
+assert transactions['TransactionID'].is_unique
+assert identities['TransactionID'].is_unique
+assert int(transactions['isFraud'].sum()) == int(source_config['expected_fraud_rows'])
+assert int(transactions['TransactionDT'].min()) == int(source_config['transaction_dt_min'])
+assert int(transactions['TransactionDT'].max()) == int(source_config['transaction_dt_max'])
+
+native_transactions = transactions.merge(
+    identities, on='TransactionID', how='left', validate='one_to_one'
+)
+assert len(native_transactions) == len(transactions)
+display(native_transactions.head())
+print('Rows with identity data:', int(native_transactions['DeviceType'].notna().sum()))'''
+    _cell(notebook, "quality-heading").source = """## Step 4 — Inspect real temporal coverage and class imbalance
+
+The chart uses relative transaction days. It must not be presented as a disclosed
+calendar period."""
+    _cell(notebook, "quality-plot").source = '''daily_quality = (
+    transactions.assign(relative_day=transactions['TransactionDT'] // 86400)
+    .groupby('relative_day')['isFraud'].agg(transactions='size', frauds='sum')
+)
+daily_quality['fraud_rate'] = daily_quality['frauds'] / daily_quality['transactions']
+fig, axes = plt.subplots(2, 1, figsize=(12, 6), sharex=True)
+daily_quality['transactions'].plot(ax=axes[0], title='Transactions by relative day')
+daily_quality['fraud_rate'].plot(ax=axes[1], title='Fraud rate by relative day')
+axes[1].set_xlabel('Relative day (source origin undisclosed)')
+plt.tight_layout()
+display(daily_quality.describe())'''
+    _cell(notebook, "convert-heading").source = """## Step 5 — Convert to the canonical schema
+
+The tested adapter hashes masked entity composites and preserves time order. The
+hashes are linkage proxies, not de-anonymization."""
+    _cell(notebook, "convert-canonical").source = '''from fraud_detection.data.adapters import CANONICAL_COLUMNS, canonicalize_ieee_cis
+
+canonical_transactions = canonicalize_ieee_cis(
+    native_transactions,
+    timeline_origin=canonical_config['relative_timeline_origin'],
+    label_delay_days=int(canonical_config['assumed_label_delay_days']),
+    customer_proxy_columns=tuple(canonical_config['customer_proxy_columns']),
+    terminal_proxy_columns=tuple(canonical_config['terminal_proxy_columns']),
+)
+assert tuple(canonical_transactions.columns) == CANONICAL_COLUMNS
+assert len(canonical_transactions) == len(transactions)
+assert int(canonical_transactions['is_fraud'].sum()) == int(source_config['expected_fraud_rows'])
+display(canonical_transactions.head())
+display(canonical_transactions.dtypes.rename('dtype').to_frame())'''
+    _cell(notebook, "save-heading").source = """## Step 6 — Save the private canonical snapshot and provenance manifest
+
+These row-level artifacts remain in the authorized user's Drive and must not be
+committed to GitHub or redistributed."""
+    _cell(notebook, "save-artifacts").source = '''canonical_transactions.to_parquet(CANONICAL_PATH, index=False, compression='zstd')
+
+manifest = {
+    'schema_version': 1,
+    'dataset_id': dataset_config['dataset_id'],
+    'created_utc': dt.datetime.now(dt.UTC).isoformat(),
+    'project_git_commit': GIT_COMMIT,
+    'dataset_config': dataset_config,
+    'source_files': raw_file_manifest.to_dict(orient='records'),
+    'canonical': {
+        'path': str(CANONICAL_PATH),
+        'sha256': sha256_file(CANONICAL_PATH),
+        'rows': len(canonical_transactions),
+        'fraud_rows': int(canonical_transactions['is_fraud'].sum()),
+        'fraud_rate': float(canonical_transactions['is_fraud'].mean()),
+        'customers': int(canonical_transactions['customer_id'].nunique()),
+        'terminals': int(canonical_transactions['terminal_id'].nunique()),
+        'event_time_min': canonical_transactions['event_time'].min().isoformat(),
+        'event_time_max': canonical_transactions['event_time'].max().isoformat(),
+        'columns': list(canonical_transactions.columns),
+        'dtypes': {name: str(dtype) for name, dtype in canonical_transactions.dtypes.items()},
+    },
+}
+MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+print('Saved private canonical file:', CANONICAL_PATH)
+print('SHA-256:', manifest['canonical']['sha256'])
+print('Manifest:', MANIFEST_PATH)'''
+    _cell(notebook, "checks-heading").source = """## Final gate
+
+Reload from Drive and verify the artifact against both the source contract and its
+manifest. OPTIONAL 02 may run only after this prints `PASS`."""
+    _cell(notebook, "readback-check").source = '''from fraud_detection.data.adapters import validate_canonical
+
+saved = validate_canonical(pd.read_parquet(CANONICAL_PATH))
+saved_manifest = json.loads(MANIFEST_PATH.read_text(encoding='utf-8'))
+assert len(saved) == int(source_config['labeled_files']['train_transaction.csv']['rows'])
+assert int(saved['is_fraud'].sum()) == int(source_config['expected_fraud_rows'])
+assert saved_manifest['dataset_id'] == 'ieee-cis-vesta-real-v1'
+assert saved_manifest['canonical']['sha256'] == sha256_file(CANONICAL_PATH)
+assert saved_manifest['dataset_config']['source']['contains_real_transactions'] is True
+print('PASS — verified real-world canonical dataset is ready for OPTIONAL 02')'''
+    _cell(notebook, "next-steps").source = """## Next step and evidence boundary
+
+Run OPTIONAL 02 in any fresh Colab session; it loads this private canonical file
+from Drive. Do not upload raw, canonical, prediction, or frozen-bundle row-level
+files to GitHub.
+
+This dataset improves external realism over a simulator, but a public historical
+benchmark cannot prove current production reliability. Before deployment, repeat
+the same temporal evaluation, calibration, drift checks, and monitoring on the
+authorized production population."""
+    nbf.validate(notebook)
+    nbf.write(notebook, path)
+
+
+def harden_downstream(root: Path) -> None:
+    path = root / "notebooks/optional/02_traditional_fraud.ipynb"
+    notebook = nbf.read(path, as_version=4)
+    notebook.cells[0].source = """# OPTIONAL 02 — Train the traditional model on IEEE-CIS/Vesta
+
+**Outcome:** consume OPTIONAL 01's verified real-world canonical dataset, train a
+time-aware traditional fraud model and router, then freeze the private upstream
+bundle required by the Agent and Qwen track."""
+    notebook.cells[1].source = """## Input and expected result
+
+Input is the private IEEE-CIS canonical Parquet in Drive. This Notebook does not
+download data and is independently runnable. It produces predictions, temporal
+split metadata, router policy, metrics, and `ieee-cis-upstream-v1`.
+
+Historical anonymized benchmark performance is research evidence, not a production
+service-level claim."""
+    setup = _cell(notebook, "7243e13b").source
+    setup = setup.replace("data/canonical/fraud-handbook-v1.parquet", "data/canonical/ieee-cis-vesta-v1.parquet")
+    setup = setup.replace("data/canonical/fraud-handbook-v1.manifest.json", "data/canonical/ieee-cis-vesta-v1.manifest.json")
+    _cell(notebook, "7243e13b").source = setup
+    _cell(notebook, "2a822ba7").source = '''dataset_manifest = json.loads(DATASET_MANIFEST.read_text(encoding='utf-8'))
+assert dataset_manifest['dataset_id'] == 'ieee-cis-vesta-real-v1'
+assert dataset_manifest['dataset_config']['source']['contains_real_transactions'] is True
+tx = pd.read_parquet(RAW)
+assert len(tx) == dataset_manifest['canonical']['rows'] == 590_540
+assert int(tx['is_fraud'].sum()) == dataset_manifest['canonical']['fraud_rows'] == 20_663
+assert list(tx.columns) == dataset_manifest['canonical']['columns']
+display(tx.head())
+display(pd.Series({
+    'rows': len(tx), 'entity_proxies': tx.customer_id.nunique(),
+    'fraud_count': int(tx.is_fraud.sum()), 'fraud_rate': tx.is_fraud.mean(),
+    'pseudo_start': tx.event_time.min(), 'pseudo_end': tx.event_time.max(),
+}))'''
+    bundle_cell = _cell_containing(notebook, "BUNDLE_CONFIG = PROJECT_ROOT")
+    bundle_cell.source = bundle_cell.source.replace(
+        "configs/upstream/fraud_handbook_v1.yaml", "configs/upstream/ieee_cis_v1.yaml"
+    ).replace("upstream/fraud-handbook-upstream-v1", "upstream/ieee-cis-upstream-v1")
+    notebook.cells[-1].source = """## Evidence boundary
+
+- The upstream model and review router are frozen before Agent/Qwen comparisons.
+- The split is chronological on the source-relative timeline.
+- Entity IDs are hashed masked-field proxies, not known people or merchants.
+- Production use still requires authorized in-domain data, recalibration, drift
+  monitoring, and a policy/cost review."""
+    nbf.validate(notebook)
+    nbf.write(notebook, path)
+
+    path = root / "notebooks/01_load_upstream_bundle.ipynb"
+    notebook = nbf.read(path, as_version=4)
+    notebook.cells[0].source = """# 01 — Load and verify the frozen IEEE-CIS/Vesta upstream stack
+
+**Outcome:** verify and install the immutable real-world-data traditional-model
+bundle before beginning Agent, prompt, or Qwen comparisons. This Notebook does not
+download Kaggle data or train a model."""
+    notebook.cells[1].source = """## Input and expected result
+
+The bundle is created privately by OPTIONAL 01 and OPTIONAL 02 from Vesta's
+anonymized real-world e-commerce transactions. Kaggle competition restrictions
+apply; do not publish the bundle or its row-level artifacts.
+
+The final gate verifies hashes, schemas, allowed routes, and fixed splits. Passing
+it establishes reproducibility, not present-day production validity."""
+    setup_cell = _cell_containing(notebook, "CONFIG = PROJECT_ROOT / 'configs/upstream/")
+    setup = setup_cell.source.replace(
+        "configs/upstream/fraud_handbook_v1.yaml", "configs/upstream/ieee_cis_v1.yaml"
+    ).replace("upstream/fraud-handbook-upstream-v1", "upstream/ieee-cis-upstream-v1")
+    setup_cell.source = setup
+    inspect_cell = _cell_containing(notebook, "CANONICAL = DRIVE_ROOT / bundle_config")
+    inspect = inspect_cell.source
+    inspect = inspect.replace(
+        "required_source_metadata = {'kind', 'contains_real_transactions', 'intended_use', 'prohibited_claim'}",
+        "required_source_metadata = {'kind', 'contains_real_transactions', 'provider', 'redistribution_policy'}",
+    ).replace(
+        "source['kind'] == 'synthetic_simulator_output'",
+        "source['kind'] == 'anonymized_real_world_ecommerce_transactions'",
+    ).replace(
+        "source['contains_real_transactions'] is False",
+        "source['contains_real_transactions'] is True",
+    ).replace("explicit synthetic-data contract", "explicit real-world-data contract")
+    inspect_cell.source = inspect
+    nbf.validate(notebook)
+    nbf.write(notebook, path)
+
+
+def harden_dataset_notebooks(root: Path) -> None:
+    harden_optional_ingestion(root / "notebooks/optional/01_prepare_main_dataset.ipynb")
+    harden_downstream(root)
+    replacements = {
+        "data/canonical/fraud-handbook-v1.parquet": "data/canonical/ieee-cis-vesta-v1.parquet",
+        "data/canonical/fraud-handbook-v1.manifest.json": "data/canonical/ieee-cis-vesta-v1.manifest.json",
+        "configs/upstream/fraud_handbook_v1.yaml": "configs/upstream/ieee_cis_v1.yaml",
+        "upstream/fraud-handbook-upstream-v1": "upstream/ieee-cis-upstream-v1",
+    }
+    for path in sorted((root / "notebooks").rglob("*.ipynb")):
+        notebook = nbf.read(path, as_version=4)
+        changed = False
+        for cell in notebook.cells:
+            revised = cell.source
+            for old, new in replacements.items():
+                revised = revised.replace(old, new)
+            if revised != cell.source:
+                cell.source = revised
+                changed = True
+        if changed:
+            nbf.validate(notebook)
+            nbf.write(notebook, path)
+
+
+if __name__ == "__main__":
+    harden_dataset_notebooks(Path(__file__).resolve().parents[1])

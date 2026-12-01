@@ -32,11 +32,29 @@ references:
       Excellent reproducible teaching reference. Do not paste GPL notebook code
       into a differently licensed distribution without an explicit licensing decision.
 
+  - id: ieee-cis-vesta-real-transactions
+    urls:
+      - https://www.kaggle.com/competitions/ieee-fraud-detection/overview
+      - https://www.kaggle.com/competitions/ieee-fraud-detection/data
+      - https://www.kaggle.com/competitions/ieee-fraud-detection/rules
+    provider: Vesta Corporation
+    license: subject_to_kaggle_competition_rules
+    role: canonical_main_dataset
+    expected_snapshot:
+      transaction_rows: 590540
+      identity_rows: 144233
+      fraud_rows: 20663
+    reuse_policy: authorized_private_download_never_redistribute_row_level_data
+    notes: >-
+      The official competition description identifies the rows as real-world
+      e-commerce transactions. Fields and time origin are anonymized; the data is
+      historical and cannot by itself establish present-day production performance.
+
   - id: fraud-detection-handbook-simulated-data-raw
     repository: https://github.com/Fraud-Detection-Handbook/simulated-data-raw
     commit: 6e67dbd0a3bfe0d7ec33abc4bce5f37cd4ff0d6a
     license: no_license_file_found
-    role: canonical_main_dataset
+    role: legacy_synthetic_pipeline_fixture
     inspected_paths:
       - data/2018-04-01.pkl
       - data/2018-09-30.pkl

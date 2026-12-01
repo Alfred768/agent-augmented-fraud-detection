@@ -1,0 +1,40 @@
+schema_version: 1
+bundle_id: ieee-cis-upstream-v1
+status: project_owned_frozen_upstream
+
+source_references:
+  dataset: ieee-cis-vesta-real-v1
+  provider: Vesta Corporation
+  distribution: Kaggle IEEE-CIS Fraud Detection competition
+
+distribution:
+  release_url: null
+  redistribution_note: >-
+    IEEE-CIS row-level data is subject to Kaggle Competition Rules. Keep the raw,
+    canonical, prediction, and bundle files in the authorized user's private Drive;
+    do not publish or redistribute them.
+
+required_files:
+  canonical_dataset: data/canonical/ieee-cis-vesta-v1.parquet
+  canonical_manifest: data/canonical/ieee-cis-vesta-v1.manifest.json
+  review_predictions: artifacts/traditional/public/review_predictions.parquet
+  split_manifest: artifacts/traditional/public/split_manifest.json
+  router_policy: artifacts/traditional/public/router_policy.json
+  upstream_artifact_manifest: artifacts/traditional/public/artifact_manifest.json
+  upstream_metrics: artifacts/traditional/public/metrics.json
+
+contract:
+  prediction_columns:
+    - transaction_id
+    - event_time
+    - customer_id
+    - amount
+    - is_fraud
+    - upstream_score
+    - route_action
+    - split
+  allowed_route_actions: [allow, review, block]
+  required_splits: [train_oof, validation, test]
+  learner_boundary: >-
+    The main track may inspect and validate these artifacts but must not retune the
+    upstream model, router, or split after beginning prompt/model comparison.

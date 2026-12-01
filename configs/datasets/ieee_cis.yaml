@@ -1,0 +1,65 @@
+schema_version: 1
+dataset_id: ieee-cis-vesta-real-v1
+role: canonical_main_dataset
+
+source:
+  kind: anonymized_real_world_ecommerce_transactions
+  contains_real_transactions: true
+  provider: Vesta Corporation
+  competition: ieee-fraud-detection
+  authority_page: https://www.kaggle.com/competitions/ieee-fraud-detection/overview
+  data_page: https://www.kaggle.com/competitions/ieee-fraud-detection/data
+  license: subject_to_kaggle_competition_rules
+  redistribution_policy: never_vendor_or_publish_raw_or_derived_row_level_data
+  access_requirements:
+    - accept_the_kaggle_competition_rules
+    - provide_KAGGLE_USERNAME_and_KAGGLE_KEY_via_colab_secrets
+  labeled_files:
+    train_transaction.csv:
+      bytes: 683351067
+      rows: 590540
+      sha256: 3a5c83ab6b3cc13dcabe5ffa9f522307fd5f7f7b6e6f6a60c32284ca6283d642
+    train_identity.csv:
+      bytes: 26529680
+      rows: 144233
+      sha256: b63c725d8377be90a995268d97f347c17d456b95db45807adcf9f59cd603c37c
+  expected_fraud_rows: 20663
+  transaction_dt_min: 86400
+  transaction_dt_max: 15811131
+  limitations:
+    - TransactionDT is relative to an undisclosed origin, not a real calendar timestamp.
+    - Most fields are anonymized and their business semantics are undisclosed.
+    - The public competition test labels are unavailable; this project temporally splits only the labeled training table.
+    - Masked card and address composites are entity proxies, not verified customer identities.
+    - Historical public data cannot establish present-day production performance.
+
+canonicalization:
+  relative_timeline_origin: "2018-01-01T00:00:00Z"
+  assumed_label_delay_days: 30
+  customer_proxy_columns: [card1, card2, card3, card5, card6, addr1]
+  terminal_proxy_columns: [ProductCD, addr2, P_emaildomain, R_emaildomain]
+  transaction_columns:
+    - TransactionID
+    - isFraud
+    - TransactionDT
+    - TransactionAmt
+    - ProductCD
+    - card1
+    - card2
+    - card3
+    - card4
+    - card5
+    - card6
+    - addr1
+    - addr2
+    - P_emaildomain
+    - R_emaildomain
+  identity_columns:
+    - TransactionID
+    - DeviceType
+    - DeviceInfo
+
+paths_relative_to_drive_root:
+  raw_directory: data/raw/ieee-cis
+  canonical_file: data/canonical/ieee-cis-vesta-v1.parquet
+  manifest_file: data/canonical/ieee-cis-vesta-v1.manifest.json

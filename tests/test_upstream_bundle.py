@@ -20,7 +20,7 @@ def _write_json(path: Path, value: object) -> None:
 
 def _workspace(tmp_path: Path) -> tuple[Path, Path]:
     project_root = Path(__file__).resolve().parents[1]
-    config = project_root / "configs/upstream/fraud_handbook_v1.yaml"
+    config = project_root / "configs/upstream/ieee_cis_v1.yaml"
     workspace = tmp_path / "workspace"
     canonical = pd.DataFrame(
         {
@@ -31,7 +31,7 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path]:
             "is_fraud": [0, 1, 0],
         }
     )
-    canonical_path = workspace / "data/canonical/fraud-handbook-v1.parquet"
+    canonical_path = workspace / "data/canonical/ieee-cis-vesta-v1.parquet"
     canonical_path.parent.mkdir(parents=True, exist_ok=True)
     canonical.to_parquet(canonical_path, index=False)
     _write_json(canonical_path.with_suffix(".manifest.json"), {"rows": 3})

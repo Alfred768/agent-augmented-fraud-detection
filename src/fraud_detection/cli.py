@@ -15,6 +15,7 @@ from fraud_detection.config import load_config
 from fraud_detection.data.adapters import (
     canonicalization_report,
     canonicalize_fraud_handbook,
+    canonicalize_ieee_cis,
     canonicalize_paysim,
 )
 from fraud_detection.data.synthetic import SimulationConfig, simulate_transactions
@@ -89,10 +90,18 @@ def command_canonicalize(args: argparse.Namespace) -> None:
         canonical = canonicalize_fraud_handbook(
             source, label_delay_days=args.label_delay_days
         )
-    else:
+    elif args.source == "paysim":
         if not args.timeline_origin:
             raise ValueError("--timeline-origin with timezone is required for PaySim")
         canonical = canonicalize_paysim(
+            source,
+            timeline_origin=args.timeline_origin,
+            label_delay_days=args.label_delay_days,
+        )
+    else:
+        if not args.timeline_origin:
+            raise ValueError("--timeline-origin with timezone is required for IEEE-CIS")
+        canonical = canonicalize_ieee_cis(
             source,
             timeline_origin=args.timeline_origin,
             label_delay_days=args.label_delay_days,
@@ -518,14 +527,14 @@ def build_parser() -> argparse.ArgumentParser:
         "canonicalize", help="Map a supported public dataset to the event contract"
     )
     canonicalize.add_argument(
-        "--source", choices=["fraud-handbook", "paysim"], required=True
+        "--source", choices=["ieee-cis", "fraud-handbook", "paysim"], required=True
     )
     canonicalize.add_argument("--input", required=True)
     canonicalize.add_argument("--output", required=True)
     canonicalize.add_argument("--label-delay-days", type=int, default=30)
     canonicalize.add_argument(
         "--timeline-origin",
-        help="PaySim only; ISO-8601 timestamp with timezone for relative step zero",
+        help="IEEE-CIS/PaySim; ISO-8601 timestamp with timezone for relative time zero",
     )
     canonicalize.set_defaults(func=command_canonicalize)
 

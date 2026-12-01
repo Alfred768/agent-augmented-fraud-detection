@@ -3,8 +3,14 @@ dataset_id: fraud-handbook-simulated-v1
 role: canonical_main_dataset
 
 source:
+  kind: synthetic_simulator_output
+  contains_real_transactions: false
+  intended_use: educational_pipeline_and_temporal_validation
+  prohibited_claim: real_world_or_coinbase_performance
+  authority_page: https://fraud-detection-handbook.github.io/fraud-detection-handbook/Chapter_3_GettingStarted/SimulatedDataset.html
   repository: https://github.com/Fraud-Detection-Handbook/simulated-data-raw
   commit: 6e67dbd0a3bfe0d7ec33abc4bce5f37cd4ff0d6a
+  tree_api_url: https://api.github.com/repos/Fraud-Detection-Handbook/simulated-data-raw/git/trees/{commit}?recursive=1
   url_template: https://raw.githubusercontent.com/Fraud-Detection-Handbook/simulated-data-raw/{commit}/data/{date}.pkl
   start_date: "2018-04-01"
   end_date: "2018-09-30"
@@ -13,6 +19,11 @@ source:
   expected_fraud_rows: 14681
   license: no_license_file_found_in_data_repository
   redistribution_policy: download_from_upstream_do_not_vendor
+  serialization: pandas_pickle_protocol_4
+  trust_boundary: >-
+    Load only files whose byte length and Git blob object ID match the tree of the
+    pinned official commit. Pickle remains executable serialization; the pinned
+    official repository is an explicit trust decision, not a general safety guarantee.
 
 native_schema:
   required_columns:

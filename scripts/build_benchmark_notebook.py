@@ -3,7 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import nbformat as nbf
-
 from colab_bootstrap import normalize_notebook
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,7 +84,7 @@ DRIVE_ROOT = Path('/content/drive/MyDrive/fraud-detection-reproduction')
 subprocess.run([sys.executable, '-m', 'pip', 'install', str(REPO_ROOT)], check=True)
 
 SPEC = REPO_ROOT / 'configs/benchmarks/contextual_fraud_v1.yaml'
-CANONICAL_DATA = DRIVE_ROOT / 'data/canonical/fraud-handbook-v1.parquet'
+CANONICAL_DATA = DRIVE_ROOT / 'data/canonical/ieee-cis-vesta-v1.parquet'
 UPSTREAM_DIR = DRIVE_ROOT / 'artifacts/traditional/public'
 PROMPT_REPORT = DRIVE_ROOT / 'reports/prompt-engineering-validation.json'
 SELECTED_PROMPT = DRIVE_ROOT / 'data/processed/selected_prompt_manifest.json'

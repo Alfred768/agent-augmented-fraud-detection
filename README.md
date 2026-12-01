@@ -249,8 +249,8 @@ and routing policy.
 
 ```mermaid
 flowchart LR
-  o1["OPTIONAL 01<br/>Prepare Handbook data"] --> o2["OPTIONAL 02<br/>Train model + router"]
-  o2 --> bundle["Freeze fraud-handbook-upstream-v1"]
+  o1["OPTIONAL 01<br/>Prepare IEEE-CIS/Vesta data"] --> o2["OPTIONAL 02<br/>Train model + router"]
+  o2 --> bundle["Freeze ieee-cis-upstream-v1"]
   bundle --> main["Return to mainline notebook 01"]
 ```
 
@@ -280,11 +280,11 @@ and reads the preceding stage's durable files from Drive.
 
 ## Frozen upstream dependency
 
-The default track consumes `fraud-handbook-upstream-v1`, defined by
-[`configs/upstream/fraud_handbook_v1.yaml`](configs/upstream/fraud_handbook_v1.yaml).
+The default track consumes the private `ieee-cis-upstream-v1`, defined by
+[`configs/upstream/ieee_cis_v1.yaml`](configs/upstream/ieee_cis_v1.yaml).
 It contains:
 
-- the canonical Fraud Detection Handbook transaction snapshot and provenance;
+- the canonical IEEE-CIS/Vesta transaction snapshot and provenance;
 - frozen out-of-fold/validation/test scores and `allow/review/block` routes;
 - chronological split and router policies;
 - upstream metrics and artifact manifests; and
@@ -294,15 +294,14 @@ The main track may inspect and verify this dependency, but it must not retune th
 traditional model or router after prompt/model comparisons begin. A materially
 different upstream stack requires a new bundle ID and a new benchmark version.
 
-A public bundle URL is intentionally **not fabricated**. The upstream simulated
-data repository does not currently provide a clear redistribution license for a
-derived archive. Until a licensing review and checksum-pinned release are complete,
-run the two optional notebooks once or obtain the bundle directly from the project
-maintainer, then place it at:
+A public bundle URL is intentionally **not fabricated**. IEEE-CIS access and reuse
+are governed by Kaggle's competition rules, so raw rows, canonical rows,
+predictions, and the derived bundle remain private to the authorized user. Accept
+the rules and run the two optional notebooks once, then keep the result at:
 
 ```text
 /content/drive/MyDrive/fraud-detection-reproduction/
-  upstream/fraud-handbook-upstream-v1/
+  upstream/ieee-cis-upstream-v1/
     upstream_bundle_manifest.json
     data/canonical/...
     artifacts/traditional/public/...
@@ -313,7 +312,7 @@ maintainer, then place it at:
 | Step | Open in Colab | Primary reference | Expected result | Continue only when |
 |---|---|---|---|---|
 | 00 | [Setup](notebooks/00_colab_setup.ipynb) | [Colab guide](COLAB.md) | Environment/run manifest on Drive | package import and Drive write pass |
-| 01 | [Load upstream bundle](notebooks/01_load_upstream_bundle.ipynb) | [bundle contract](configs/upstream/fraud_handbook_v1.yaml) | verified canonical data, scores, routes, and policies | every hash and route/split contract passes |
+| 01 | [Load upstream bundle](notebooks/01_load_upstream_bundle.ipynb) | [bundle contract](configs/upstream/ieee_cis_v1.yaml) | verified canonical data, scores, routes, and policies | every hash and route/split contract passes |
 | 02 | [Routing and context](notebooks/02_review_routing_and_context.ipynb) | [Coinbase Part 1](https://www.coinbase.com/blog/part-one-how-coinbase-built-evaluated-and-post-trained-a-fraud-agent) | routed cohort and label-free structured prompts | IDs match router; history is strictly prior; no label leaks |
 | 03 | [Prompt engineering](notebooks/03_prompt_engineering.ipynb) | [prompt implementation](src/fraud_detection/serving/prompt.py) | prompt ablations, selection report, frozen prompt dataset | one variant passes gates or a documented repair/train decision exists |
 | 04 | [Freeze benchmark](notebooks/04_freeze_benchmark.ipynb) | [benchmark protocol](docs/benchmark-protocol.md) | hashed cohorts, metric contract, sealed test labels | verification passes and test remains sealed |
@@ -433,7 +432,8 @@ A release is not production-ready until all of these pass:
 | [Coinbase Part 1](https://www.coinbase.com/blog/part-one-how-coinbase-built-evaluated-and-post-trained-a-fraud-agent) | Public architecture and build narrative | Private data, prompt, rules, thresholds, code |
 | [Coinbase Part 2](https://www.coinbase.com/blog/part-two-owning-intelligence-series) | Evaluation narrative | Reproducible private benchmark |
 | [Coinbase Part 3](https://www.coinbase.com/blog/part-three-owning-intelligence-series) | Post-training/serving narrative | Exact private GRPO recipe |
-| [Pinned Handbook raw data](https://github.com/Fraud-Detection-Handbook/simulated-data-raw/tree/6e67dbd0a3bfe0d7ec33abc4bce5f37cd4ff0d6a) | Canonical 183-day project input | Coinbase traffic or real fraud outcomes |
+| [IEEE-CIS/Vesta data](https://www.kaggle.com/competitions/ieee-fraud-detection/data) | Canonical anonymized real-world e-commerce input | Current Coinbase traffic, disclosed field semantics, or deployment proof |
+| [Pinned Handbook raw data](https://github.com/Fraud-Detection-Handbook/simulated-data-raw/tree/6e67dbd0a3bfe0d7ec33abc4bce5f37cd4ff0d6a) | Legacy synthetic pipeline fixture | Real fraud outcomes or production evidence |
 | [Fraud Detection Handbook](https://github.com/Fraud-Detection-Handbook/fraud-detection-handbook/tree/81cf7d1714bb7b2f5b496407d9055d91dc68dc25) | Temporal fraud methodology and teaching benchmark | Feature store or live payment service |
 | [Feast GCP fraud tutorial](https://github.com/feast-dev/feast-gcp-fraud-tutorial/tree/2555b40d63b54cd9468ce16c0afff8991ca97ca7) | Offline/online feature-store comparison | Licensed Coinbase implementation |
 | [MLRun fraud demo](https://github.com/mlrun/demo-fraud/tree/d1294bd168d8a87ea314e1ffea14244609c0d57e) | Notebook-to-pipeline/serving organization | Coinbase model or policy |

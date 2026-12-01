@@ -8,13 +8,17 @@ __pycache__/
 
 # Generated data and experiment outputs
 data/raw/*
+data/canonical/*
 data/interim/*
 data/processed/*
 !data/raw/.gitkeep
+!data/canonical/.gitkeep
 !data/interim/.gitkeep
 !data/processed/.gitkeep
 artifacts/*
 !artifacts/.gitkeep
+upstream/*
+!upstream/.gitkeep
 
 # Model and experiment trackers
 wandb/

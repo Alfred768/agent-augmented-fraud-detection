@@ -1,7 +1,9 @@
 # Canonical transaction data contract
 
-The main learning path has one source dataset: the Fraud Detection Handbook
-snapshot pinned in `configs/datasets/fraud_handbook.yaml`. Optional notebook
+The main learning path has one source dataset: the labeled IEEE-CIS/Vesta
+snapshot pinned in `configs/datasets/ieee_cis.yaml`. The official competition
+description identifies it as anonymized real-world e-commerce transactions.
+Optional notebook
 `optional/01_prepare_main_dataset.ipynb` performs and audits the only
 native-to-canonical conversion. Mainline notebook 01 verifies the frozen upstream
 bundle, and notebooks 02–07 consume the installed artifact. Readers do not
@@ -32,9 +34,10 @@ Preserve original source files separately so every transformation is auditable.
 | `country` | string | `US` |
 | `currency` | string | `USD` |
 
-For the canonical Handbook snapshot, unavailable context is explicit rather
-than guessed: `merchant_category=simulated_terminal`,
-`channel=simulated_card`, `country=ZZ`, and `currency=SIM`.
+For the canonical IEEE-CIS snapshot, `ProductCD` becomes the declared product
+category, masked card/device fields form the channel descriptor, `addr2` remains
+an anonymous country proxy, and currency is explicitly `UNDISCLOSED`. These
+values must not be presented as recovered business semantics.
 
 ## Non-negotiable rules
 
@@ -49,11 +52,12 @@ than guessed: `merchant_category=simulated_terminal`,
 
 ## Dataset-specific notes
 
-- **Fraud Detection Handbook (canonical main dataset):** OPTIONAL 01 maps its
-  pinned 183-day native snapshot directly and adds a declared 30-day label delay;
-  mainline notebook 01 only verifies and installs the frozen result.
+- **IEEE-CIS/Vesta (canonical main dataset):** OPTIONAL 01 joins the labeled
+  transaction and identity tables, retains the relative timeline, hashes declared
+  masked-field composites into entity proxies, and adds an assumed 30-day label
+  delay. Mainline notebook 01 only verifies and installs the frozen result.
 - **PaySim:** treat `nameOrig` as the primary entity and inspect all balance fields for leakage.
   `isFraud`, not `isFlaggedFraud`, is the target.
-- **IEEE-CIS:** `TransactionDT` is an offset rather than a real timestamp. Document how pseudo-entity
-  keys are constructed from anonymized card/address/device fields and test those keys for leakage.
+- **Fraud Detection Handbook:** retained only as a legacy synthetic fixture and
+  methodology reference; it is not the canonical training dataset.
 

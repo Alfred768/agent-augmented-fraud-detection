@@ -1,12 +1,17 @@
+from pathlib import Path
+
 import pandas as pd
 import pytest
+import yaml
 
 from fraud_detection.data.adapters import (
     CANONICAL_COLUMNS,
     FRAUD_HANDBOOK_COLUMN_MAP,
     canonicalize_fraud_handbook,
+    canonicalize_ieee_cis,
     canonicalize_paysim,
 )
+from fraud_detection.data.integrity import git_blob_sha1, verify_git_blob
 
 
 def test_handbook_adapter_adds_declared_label_delay() -> None:
@@ -57,4 +62,70 @@ def test_paysim_requires_timezone_in_relative_origin() -> None:
     )
     with pytest.raises(ValueError, match="timezone"):
         canonicalize_paysim(source, timeline_origin="2026-01-01")
+
+
+def test_git_blob_verification_matches_git_object_format(tmp_path) -> None:
+    source = tmp_path / "example.pkl"
+    source.write_bytes(b"trusted pinned bytes")
+    expected = "fbd9d3c90b8478ff287e25c551c6c7aa83ebfa49"
+    assert git_blob_sha1(source) == expected
+    verify_git_blob(
+        source,
+        expected_sha1=expected,
+        expected_bytes=len(b"trusted pinned bytes"),
+    )
+
+
+def test_git_blob_verification_rejects_cached_mutation(tmp_path) -> None:
+    source = tmp_path / "example.pkl"
+    source.write_bytes(b"original")
+    expected = git_blob_sha1(source)
+    source.write_bytes(b"mutated")
+    with pytest.raises(ValueError, match="Git blob mismatch"):
+        verify_git_blob(source, expected_sha1=expected, expected_bytes=len(b"mutated"))
+
+
+def test_ieee_cis_dataset_contract_records_real_but_anonymized_source() -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    config = yaml.safe_load(
+        (project_root / "configs/datasets/ieee_cis.yaml").read_text(encoding="utf-8")
+    )
+    source = config["source"]
+    assert source["kind"] == "anonymized_real_world_ecommerce_transactions"
+    assert source["contains_real_transactions"] is True
+    assert source["license"] == "subject_to_kaggle_competition_rules"
+
+
+def test_ieee_cis_adapter_builds_hashed_proxies_and_relative_timeline() -> None:
+    source = pd.DataFrame(
+        {
+            "TransactionID": [1001, 1002],
+            "isFraud": [0, 1],
+            "TransactionDT": [86400, 90000],
+            "TransactionAmt": [12.5, 999.0],
+            "ProductCD": ["W", "C"],
+            "card1": [1111, 2222],
+            "card2": [100, None],
+            "card3": [150, 150],
+            "card4": ["visa", "mastercard"],
+            "card5": [226, 166],
+            "card6": ["debit", "credit"],
+            "addr1": [315, 325],
+            "addr2": [87, 87],
+            "P_emaildomain": ["example.com", None],
+            "R_emaildomain": [None, "receiver.test"],
+            "DeviceType": ["desktop", None],
+        }
+    )
+    result = canonicalize_ieee_cis(
+        source,
+        timeline_origin="2018-01-01T00:00:00Z",
+        label_delay_days=30,
+    )
+    assert tuple(result.columns) == CANONICAL_COLUMNS
+    assert result["customer_id"].str.startswith("card_").all()
+    assert result["terminal_id"].str.startswith("destination_").all()
+    assert result["event_time"].min() == pd.Timestamp("2018-01-02T00:00:00Z")
+    assert result["currency"].eq("UNDISCLOSED").all()
+    assert result["is_fraud"].tolist() == [0, 1]
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -98,7 +99,68 @@ def canonicalize_paysim(
     result["label_available_time"] = result["event_time"] + pd.to_timedelta(
         label_delay_days, unit="D"
     )
-    return validate_canonical(result)
+    return validate_canonical(result[list(CANONICAL_COLUMNS)])
+
+
+def canonicalize_ieee_cis(
+    source: pd.DataFrame,
+    *,
+    timeline_origin: str,
+    label_delay_days: int = 30,
+    customer_proxy_columns: tuple[str, ...] = (
+        "card1", "card2", "card3", "card5", "card6", "addr1"
+    ),
+    terminal_proxy_columns: tuple[str, ...] = (
+        "ProductCD", "addr2", "P_emaildomain", "R_emaildomain"
+    ),
+) -> pd.DataFrame:
+    """Map labeled IEEE-CIS/Vesta transactions to the canonical event contract.
+
+    ``TransactionDT`` is an offset from an undisclosed origin. The supplied origin
+    creates a reproducible pseudo-calendar while preserving real ordering and time
+    differences. Masked card/address composites are hashed entity proxies, not
+    verified people or merchants.
+    """
+
+    required = {
+        "TransactionID", "isFraud", "TransactionDT", "TransactionAmt",
+        "ProductCD", "card4", "card6", "addr2", "DeviceType",
+        *customer_proxy_columns, *terminal_proxy_columns,
+    }
+    missing = required - set(source.columns)
+    if missing:
+        raise ValueError(f"IEEE-CIS source is missing columns: {sorted(missing)}")
+    origin = pd.Timestamp(timeline_origin)
+    if origin.tzinfo is None:
+        raise ValueError("timeline_origin must include an explicit timezone")
+    origin = origin.tz_convert("UTC")
+
+    event_time = origin + pd.to_timedelta(source["TransactionDT"], unit="s")
+    result = pd.DataFrame(
+        {
+            "transaction_id": source["TransactionID"].astype("int64").astype(str),
+            "event_time": event_time,
+            "customer_id": _hashed_proxy(source, customer_proxy_columns, prefix="card"),
+            "terminal_id": _hashed_proxy(source, terminal_proxy_columns, prefix="destination"),
+            "amount": pd.to_numeric(source["TransactionAmt"], errors="raise"),
+            "is_fraud": pd.to_numeric(source["isFraud"], errors="raise").astype(int),
+            "merchant_category": source["ProductCD"].astype("string").fillna("unknown"),
+            "channel": (
+                source[["card4", "card6", "DeviceType"]]
+                .astype("string")
+                .fillna("unknown")
+                .agg("|".join, axis=1)
+            ),
+            "country": source["addr2"].astype("string").fillna("unknown").map(
+                lambda value: f"anonymous_addr2:{value}"
+            ),
+            "currency": "UNDISCLOSED",
+        }
+    )
+    result["label_available_time"] = result["event_time"] + pd.to_timedelta(
+        label_delay_days, unit="D"
+    )
+    return validate_canonical(result[list(CANONICAL_COLUMNS)])
 
 
 def validate_canonical(frame: pd.DataFrame) -> pd.DataFrame:
@@ -145,4 +207,11 @@ def _require_columns(frame: pd.DataFrame, mapping: dict[str, str]) -> None:
     missing = set(mapping) - set(frame.columns)
     if missing:
         raise ValueError(f"Source is missing columns: {sorted(missing)}")
+
+
+def _hashed_proxy(frame: pd.DataFrame, columns: tuple[str, ...], *, prefix: str) -> pd.Series:
+    normalized = frame[list(columns)].astype("string").fillna("<NA>").agg("|".join, axis=1)
+    return normalized.map(
+        lambda value: f"{prefix}_{hashlib.sha256(value.encode('utf-8')).hexdigest()[:24]}"
+    )
 

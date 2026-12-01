@@ -1,14 +1,14 @@
 # Public-data plan
 
 The main project dataset is no longer a reader choice. The canonical notebooks
-use the complete Fraud Detection Handbook simulated stream pinned in
-`configs/datasets/fraud_handbook.yaml`: 183 daily files, 1,754,155
-transactions, and 14,681 fraud rows from 2018-04-01 through 2018-09-30.
-The optional foundation notebooks download, canonicalize, model, and freeze it.
+use the labeled IEEE-CIS/Vesta training snapshot pinned in
+`configs/datasets/ieee_cis.yaml`: 590,540 anonymized real-world e-commerce
+transactions and 20,663 fraud rows. The optional foundation notebooks privately
+download, verify, canonicalize, model, and freeze it.
 Mainline notebook 01 verifies that bundle; notebooks 02–07 consume the exact
 installed artifacts without guessing source columns or retraining the upstream.
 
-No public dataset reproduces Coinbase's private transaction stream, internal
+Real-world source does not mean production-equivalent. No public dataset reproduces Coinbase's private transaction stream, internal
 summaries, review labels, delayed outcomes, or production costs. The other
 datasets below are separate robustness extensions, not substitutes in the main
 run.
@@ -17,14 +17,15 @@ run.
 
 | Stage | Dataset | Best use | Important limitation |
 |---|---|---|---|
-| Canonical main run | [Fraud Detection Handbook simulator](https://fraud-detection-handbook.github.io/fraud-detection-handbook/) | Transaction sequences, customer/terminal histories, temporal validation | Simulated scenarios |
+| Canonical main run | [IEEE-CIS Fraud Detection](https://www.kaggle.com/c/ieee-fraud-detection/data) | Real-world anonymized e-commerce fraud at scale | Rules-gated access; relative time; masked semantics; historical distribution |
 | Software unit tests only | This project's small synthetic generator | Validate isolated code contracts | Never a benchmark result |
 | Mobile-money stress test | [PaySim paper](https://www.msc-les.org/proceedings/emss/2016/EMSS2016_249.pdf) | Sender/receiver history and fraud scenarios | Simulated and widely overused |
-| Hard anonymized transaction test | [IEEE-CIS Fraud Detection](https://www.kaggle.com/c/ieee-fraud-detection/data) | Scale, missing data, drift, anonymized identifiers | Competition rules; time is relative; feature semantics are limited |
+| Legacy methodology fixture | [Fraud Detection Handbook simulator](https://fraud-detection-handbook.github.io/fraud-detection-handbook/) | Feature and temporal-validation teaching | Synthetic; never production evidence |
 | Tabular drift/fairness test | [Bank Account Fraud suite](https://github.com/feedzai/bank-account-fraud) | Strong traditional benchmark, temporal dynamics, bias variants | Account applications, not transaction sequences; a weaker fit for contextual LLM review |
 
-The LLM-agent reproduction uses the Handbook data because it has readable
-transaction context and recurring entities. Use BAF only in a separate run to
+The LLM-agent reproduction uses IEEE-CIS because it supplies real transaction
+outcomes, a temporal ordering, recurring masked-field entity proxies, and missing
+identity/device context. Use BAF only in a separate run to
 test whether the traditional-model and evaluation discipline generalize; do not
 force an LLM onto it merely because it is available.
 
@@ -43,22 +44,23 @@ else. Before modeling:
 7. Preserve natural class prevalence in validation and test.
 8. Split by time before fitting imputers, encoders, scalers, samplers, or models.
 9. Save row counts, fraud prevalence, entity overlap, and checksums in a split manifest.
-10. Run the same leakage tests used by the synthetic pipeline.
+10. Run the same leakage tests used by the canonical pipeline.
 
 ## Dataset-specific starting mappings
 
-### Fraud Detection Handbook
+### IEEE-CIS/Vesta
 
-- `TRANSACTION_ID` → `transaction_id`
-- `TX_DATETIME` → `event_time`
-- `CUSTOMER_ID` → `customer_id`
-- `TERMINAL_ID` → `terminal_id` and destination identity
-- `TX_AMOUNT` → `amount`
-- `TX_FRAUD` → `is_fraud`
+- `TransactionID` → `transaction_id`
+- declared pseudo-origin + `TransactionDT` seconds → relative `event_time`
+- hashed `(card1, card2, card3, card5, card6, addr1)` → customer/card proxy
+- hashed `(ProductCD, addr2, P_emaildomain, R_emaildomain)` → destination proxy
+- `TransactionAmt` → `amount`
+- `isFraud` → `is_fraud`
 
-The simulator includes customer and terminal fraud scenarios, which makes the prior-transaction
-and terminal-history features meaningful. Add a declared label delay because immediate simulator
-labels are not realistic authorization-time knowledge.
+Join identity data on `TransactionID`. Do not infer business meaning for anonymous
+fields or describe the pseudo-calendar as source dates. The 30-day label delay is
+a declared sensitivity assumption because the public data does not disclose
+outcome maturation time.
 
 ### PaySim
 
@@ -73,12 +75,11 @@ labels are not realistic authorization-time knowledge.
 Do not expose `isFlaggedFraud` to the learned model without a specific experiment: it represents a
 pre-existing rule/policy and should normally be treated as an upstream rule signal or ablation.
 
-### IEEE-CIS
+### Fraud Detection Handbook (legacy)
 
-Join transaction and identity files on `TransactionID`. Use `TransactionDT` only as a relative
-ordering variable. Candidate recurring-entity keys can be constructed from declared card/address
-fields, but each construction is an assumption and must be stress-tested. Never infer that the
-anonymized `V` columns have business meaning in an LLM prompt.
+Keep this simulator only for unit/integration exercises and methodology teaching.
+Its outputs must never be mixed into the canonical real-world training run or used
+to support a production-performance claim.
 
 ### BAF
 

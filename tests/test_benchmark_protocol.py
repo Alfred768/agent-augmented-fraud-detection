@@ -26,6 +26,7 @@ def _freeze_fixture(tmp_path: Path) -> Path:
     )
     spec["dataset"]["expected_rows"] = 8
     spec["dataset"]["expected_fraud_rows"] = 4
+    spec["dataset"]["expected_start"] = "2018-04-01"
     spec["dataset"]["expected_end"] = "2018-04-01"
     spec["uncertainty"]["replicates"] = 20
     spec["guardrails"]["maximum_review_rate"] = 0.50

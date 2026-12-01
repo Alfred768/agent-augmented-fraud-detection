@@ -33,8 +33,9 @@ the primary deployment result.
 
 ## Data and task contract
 
-The main dataset remains the pinned
-[Fraud Detection Handbook simulated transaction stream](https://github.com/Fraud-Detection-Handbook/simulated-data-raw).
+The main dataset is the pinned labeled
+[IEEE-CIS/Vesta competition snapshot](https://www.kaggle.com/competitions/ieee-fraud-detection/data),
+described by its provider as anonymized real-world e-commerce transactions.
 The optional foundation notebooks map native columns to the event schema, add
 point-in-time features, create chronological windows with embargoes, fit the
 traditional model, and freeze the router. Mainline notebook 01 verifies and
@@ -51,11 +52,11 @@ For every reviewed event, the model-visible request contains:
 The current transaction is formatted separately and removed from the history. Fraud
 labels, chargebacks, investigation outcomes, and future events remain evaluator-only.
 
-The Handbook data is suitable for temporal methodology, reproducible feature building,
-and the mechanics of contextual review. It does **not** contain Coinbase's guest-checkout
-identity, device, destination, or payment-method fields. A strong result here is evidence
-that the pipeline works on this declared public task—not proof of Coinbase production
-performance.
+IEEE-CIS is suitable for temporal methodology, reproducible feature building, and
+the mechanics of contextual review. Its time origin and most business semantics
+are masked, and the hashed entity composites are only proxies. A strong result is
+evidence that the pipeline works on this historical declared task—not proof of
+current Coinbase or other production performance.
 
 ## Frozen partitions
 
@@ -169,7 +170,7 @@ Freeze from Colab after notebook 03:
 ```bash
 python -m fraud_detection.cli freeze-benchmark \
   --spec configs/benchmarks/contextual_fraud_v1.yaml \
-  --data "$DRIVE_ROOT/data/canonical/fraud-handbook-v1.parquet" \
+  --data "$DRIVE_ROOT/data/canonical/ieee-cis-vesta-v1.parquet" \
   --predictions "$DRIVE_ROOT/artifacts/traditional/public/review_predictions.parquet" \
   --split-manifest "$DRIVE_ROOT/artifacts/traditional/public/split_manifest.json" \
   --router-policy "$DRIVE_ROOT/artifacts/traditional/public/router_policy.json" \
