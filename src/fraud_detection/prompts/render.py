@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Iterator
 from typing import Any
 
 import pandas as pd
@@ -20,6 +21,22 @@ def render_review_prompts(
 
     Outcomes remain top-level trainer/evaluator metadata. They never enter ``messages``.
     """
+    return list(iter_review_prompts(
+        transactions,
+        routed_predictions,
+        prompt_builder=prompt_builder,
+        history_size=history_size,
+    ))
+
+
+def iter_review_prompts(
+    transactions: pd.DataFrame,
+    routed_predictions: pd.DataFrame,
+    *,
+    prompt_builder: FraudPromptBuilder,
+    history_size: int = 1000,
+) -> Iterator[dict[str, Any]]:
+    """Yield review prompts in event order so large cohorts can be written incrementally."""
     raw = transactions.copy()
     raw["event_time"] = pd.to_datetime(raw["event_time"], utc=True)
     raw = raw.sort_values(["event_time", "transaction_id"])
@@ -41,7 +58,6 @@ def render_review_prompts(
     histories: dict[str, deque[TransactionEvent]] = defaultdict(
         lambda: deque(maxlen=history_size)
     )
-    prompts: list[dict[str, Any]] = []
     for row in joined.itertuples(index=False):
         current = _event_from_row(row)
         customer_history = list(histories[current.customer_id])
@@ -66,9 +82,8 @@ def render_review_prompts(
                 }
             if record["split"] != "test":
                 record["ground_truth"] = int(row.is_fraud)
-            prompts.append(record)
+            yield record
         histories[current.customer_id].append(current)
-    return prompts
 
 
 def _event_from_row(row: Any) -> TransactionEvent:

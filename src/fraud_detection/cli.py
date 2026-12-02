@@ -14,6 +14,7 @@ import pandas as pd
 
 from fraud_detection.config import load_config
 from fraud_detection.data.adapters import (
+    CANONICAL_COLUMNS,
     canonicalization_report,
     canonicalize_fraud_handbook,
     canonicalize_ieee_cis,
@@ -41,7 +42,7 @@ from fraud_detection.models.traditional import (
     predict_fraud_probability,
     resolve_feature_columns,
 )
-from fraud_detection.prompts.render import render_review_prompts
+from fraud_detection.prompts.render import iter_review_prompts, render_review_prompts
 from fraud_detection.prompts.variants import cohort_sha256, load_prompt_variants
 from fraud_detection.routing.policy import (
     quantile_threshold_candidates,
@@ -677,9 +678,45 @@ def _prompt_builder_from_config(
 
 def command_build_prompts(args: argparse.Namespace) -> None:
     config = load_config(args.config)
-    raw = pd.read_parquet(args.data)
     predictions = pd.read_parquet(args.predictions)
+    validation_start = pd.to_datetime(
+        predictions.loc[predictions["split"].eq("validation"), "event_time"], utc=True
+    ).min()
     predictions = predictions.loc[predictions["split"].isin(args.splits)].copy()
+    if predictions.empty:
+        raise ValueError(f"No routed predictions for requested splits: {args.splits}")
+    import pyarrow.parquet as pq
+
+    available = set(pq.ParquetFile(args.data).schema.names)
+    prompt_columns = [
+        column for column in (*CANONICAL_COLUMNS, "payment_method", "destination_id", "device_id")
+        if column in available
+    ]
+    last_event_time = pd.to_datetime(predictions["event_time"], utc=True).max()
+    raw = pd.read_parquet(
+        args.data,
+        columns=prompt_columns,
+        filters=[("event_time", "<=", last_event_time)],
+    )
+    if predictions["split"].eq("train_oof").any():
+        if pd.isna(validation_start):
+            raise ValueError("Validation start is required to check training label maturity")
+        label_available = pd.Series(
+            raw["label_available_time"].to_numpy(), index=raw["transaction_id"]
+        )
+        training_rows = predictions["split"].eq("train_oof")
+        training_label_time = pd.to_datetime(
+            predictions.loc[training_rows, "transaction_id"].map(label_available),
+            utc=True,
+        )
+        if training_label_time.isna().any():
+            raise ValueError("Some training prompt IDs are missing label availability times")
+        matured_ids = set(predictions.loc[training_rows].loc[
+            training_label_time.le(validation_start), "transaction_id"
+        ])
+        predictions = predictions.loc[
+            ~training_rows | predictions["transaction_id"].isin(matured_ids)
+        ].copy()
     project_root = Path(args.config).resolve().parent.parent
     prompt_config = config["prompt"]
     if args.prompt_variant_name:
@@ -701,7 +738,7 @@ def command_build_prompts(args: argparse.Namespace) -> None:
         prompt_builder = selected[0].builder
     else:
         prompt_builder = _prompt_builder_from_config(prompt_config, project_root)
-    prompts = render_review_prompts(
+    prompts = iter_review_prompts(
         raw,
         predictions,
         prompt_builder=prompt_builder,
@@ -709,10 +746,12 @@ def command_build_prompts(args: argparse.Namespace) -> None:
     )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
     with output.open("w", encoding="utf-8") as handle:
         for prompt in prompts:
             handle.write(json.dumps(prompt, separators=(",", ":")) + "\n")
-    print(json.dumps({"output": str(output), "review_prompts": len(prompts)}, indent=2))
+            count += 1
+    print(json.dumps({"output": str(output), "review_prompts": count}, indent=2))
 
 
 def command_build_prompt_variants(args: argparse.Namespace) -> None:

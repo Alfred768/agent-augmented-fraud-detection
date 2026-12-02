@@ -930,7 +930,11 @@ anonymized real-world e-commerce transactions. Kaggle competition restrictions
 apply; do not publish the bundle or its row-level artifacts.
 
 The final gate verifies hashes, schemas, allowed routes, and fixed splits. Passing
-it establishes reproducibility, not present-day production validity."""
+it establishes reproducibility, not present-day production validity. The model is not
+loaded into this notebook's Python memory: downstream notebooks read the verified
+Drive artifacts in their own Colab sessions. Notebook 02 can run independently.
+Its prompt experiment uses frozen scores and routes; the seven-file hand-off
+does not include `model.joblib` for scoring new transactions."""
     setup_cell = _cell_containing(notebook, "CONFIG = PROJECT_ROOT / 'configs/upstream/")
     setup = setup_cell.source.replace(
         "configs/upstream/fraud_handbook_v1.yaml", "configs/upstream/ieee_cis_v1.yaml"
