@@ -32,6 +32,7 @@ from fraud_detection.evaluation.metrics import (
 )
 from fraud_detection.features.temporal import build_temporal_features, chronological_split
 from fraud_detection.models.traditional import (
+    DERIVED_NUMERIC_FEATURES,
     SUPPORTED_MODEL_CANDIDATES,
     FeatureColumns,
     add_point_in_time_features,
@@ -195,7 +196,12 @@ def _fit_temporally_calibrated_model(
     if fit_frame["is_fraud"].nunique() != 2:
         raise ValueError("Model-fit window must contain both classes")
     model = _make_model(model_config, candidate_name, feature_columns)
-    model.fit(fit_frame[feature_columns.all], fit_frame["is_fraud"])
+    fit_kwargs = {}
+    if candidate_name.startswith("lightgbm"):
+        fit_kwargs["classifier__categorical_feature"] = list(
+            range(len(feature_columns.numeric), len(feature_columns.all))
+        )
+    model.fit(fit_frame[feature_columns.all], fit_frame["is_fraud"], **fit_kwargs)
     return fit_platt_calibrator(
         model,
         calibration_frame,
@@ -348,6 +354,10 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             model_config.get("max_source_numeric_features", 256)
         ),
     )
+    enriched_feature_columns = FeatureColumns(
+        numeric=(*feature_columns.numeric, *DERIVED_NUMERIC_FEATURES),
+        categorical=feature_columns.categorical,
+    )
     print(
         f"Selected {len(feature_columns.numeric):,} numeric and "
         f"{len(feature_columns.categorical):,} categorical features",
@@ -356,7 +366,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     compact_columns = list(
         dict.fromkeys(
             [
-                *feature_columns.all,
+                *enriched_feature_columns.all,
                 *PREDICTION_CONTEXT_COLUMNS,
                 "label_available_time",
             ]
@@ -386,11 +396,17 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     candidate_thresholds: dict[str, float] = {}
     candidate_metrics: dict[str, dict[str, Any]] = {}
     candidate_routing: dict[str, dict[str, Any]] = {}
-    best_candidate: tuple[tuple[float, float, float, float], str, Any, Any] | None = None
+    best_candidate: tuple[tuple[float, ...], str, Any, Any] | None = None
+    validation_midpoint = validation_frame["event_time"].median()
     for candidate_name in candidate_names:
         print(f"[4/7] Fitting candidate: {candidate_name}", flush=True)
+        candidate_features = (
+            enriched_feature_columns
+            if candidate_name == "lightgbm_enriched"
+            else feature_columns
+        )
         candidate_model = _fit_temporally_calibrated_model(
-            train, model_config, candidate_name, feature_columns
+            train, model_config, candidate_name, candidate_features
         )
         scores = predict_fraud_probability(candidate_model, validation_frame)
         candidate_threshold = _select_threshold(
@@ -445,6 +461,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             continue
         candidate_routing[candidate_name] = {
             "feasible": True,
+            "feature_count": len(candidate_features.all),
             "policy": asdict(candidate_router.policy),
             "review_rate": candidate_router.review_rate,
             "upstream_block_rate": candidate_router.upstream_block_rate,
@@ -465,8 +482,28 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             "block_threshold_candidates": block_candidates,
             "review_lower_candidates": review_candidates,
         }
+        candidate_actions = candidate_router.policy.apply(validation_candidate)
+        period_coverages = []
+        for period_name, period_mask in (
+            ("earlier_validation", validation_frame["event_time"].le(validation_midpoint)),
+            ("later_validation", validation_frame["event_time"].gt(validation_midpoint)),
+        ):
+            period_fraud = validation_candidate["is_fraud"].eq(1) & period_mask
+            period_allowed = candidate_actions.eq("allow") & period_fraud
+            fraud_count = int(period_fraud.sum())
+            period_coverage = 1.0 - int(period_allowed.sum()) / fraud_count if fraud_count else 0.0
+            period_coverages.append(period_coverage)
+            candidate_routing[candidate_name][period_name] = {
+                "fraud_count_coverage": period_coverage,
+                "fraud_allowed_rows": int(period_allowed.sum()),
+                "review_rate": float(candidate_actions.loc[period_mask].eq("review").mean()),
+            }
+        candidate_routing[candidate_name]["worst_period_fraud_coverage"] = min(
+            period_coverages
+        )
         objective = (
             candidate_router.fraud_count_covered_by_block_or_review,
+            min(period_coverages),
             candidate_router.fraud_value_covered_by_block_or_review,
             float(candidate_metrics[candidate_name][selection_metric]),
             -float(candidate_metrics[candidate_name]["brier_score"]),
@@ -488,13 +525,16 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             + json.dumps(candidate_routing, indent=2)
         )
     _, selected_model, model, selection = best_candidate
+    selected_feature_columns = (
+        enriched_feature_columns if selected_model == "lightgbm_enriched" else feature_columns
+    )
     del best_candidate
     validation_scores = candidate_scores[selected_model]
     threshold = candidate_thresholds[selected_model]
     validation_metrics = candidate_metrics[selected_model]
     print(f"[5/7] Generating expanding-window OOF scores for {selected_model}", flush=True)
     oof_predictions = _expanding_oof_scores(
-        oof_train, model_config, selected_model, feature_columns
+        oof_train, model_config, selected_model, selected_feature_columns
     )
     print("[6/7] Scoring held-out validation and sealed test rows", flush=True)
     test_scores = predict_fraud_probability(model, test_frame)
@@ -592,11 +632,11 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     )
     artifact_manifest = {
         "model_sha256": _sha256(model_path),
-        "feature_columns": feature_columns.all,
+        "feature_columns": selected_feature_columns.all,
         "feature_counts": {
-            "numeric": len(feature_columns.numeric),
-            "categorical": len(feature_columns.categorical),
-            "total": len(feature_columns.all),
+            "numeric": len(selected_feature_columns.numeric),
+            "categorical": len(selected_feature_columns.categorical),
+            "total": len(selected_feature_columns.all),
         },
         "model_candidates": candidate_names,
         "selected_model": selected_model,

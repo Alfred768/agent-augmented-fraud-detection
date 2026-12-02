@@ -7,6 +7,7 @@ from fraud_detection.features.temporal import chronological_split
 from fraud_detection.models.traditional import (
     DEFAULT_FEATURES,
     SUPPORTED_MODEL_CANDIDATES,
+    add_point_in_time_features,
     build_baseline_pipeline,
     resolve_feature_columns,
 )
@@ -24,6 +25,8 @@ def _training_frame(rows: int = 80) -> tuple[pd.DataFrame, np.ndarray]:
 
 @pytest.mark.parametrize("candidate_name", SUPPORTED_MODEL_CANDIDATES)
 def test_model_candidates_fit_and_score(candidate_name: str) -> None:
+    if candidate_name.startswith("lightgbm"):
+        pytest.importorskip("lightgbm")
     features, labels = _training_frame()
     model = build_baseline_pipeline(
         candidate_name=candidate_name,
@@ -36,6 +39,30 @@ def test_model_candidates_fit_and_score(candidate_name: str) -> None:
     scores = model.predict_proba(features.iloc[:5])[:, 1]
     assert scores.shape == (5,)
     assert np.isfinite(scores).all()
+
+
+def test_uid_history_features_use_only_prior_rows() -> None:
+    frame = pd.DataFrame({
+        "event_time": pd.to_datetime([
+            "2025-01-01T00:00:00Z", "2025-01-01T01:00:00Z",
+            "2025-01-02T00:00:00Z",
+        ]),
+        "amount": [10.0, 20.0, 30.0],
+        "ieee_num_card1": [100.0] * 3,
+        "ieee_num_addr1": [200.0] * 3,
+        "ieee_num_d1": [1.0, 1.0, 2.0],
+        "customer_prior_amount_mean_24h": [0.0, 10.0, 15.0],
+        "customer_prior_amount_mean_168h": [0.0, 10.0, 15.0],
+        "terminal_prior_amount_mean_24h": [0.0, 10.0, 15.0],
+    })
+    result = add_point_in_time_features(frame)
+    assert result["uid_prior_count"].tolist() == [0, 1, 2]
+    assert np.isnan(result.loc[0, "uid_prior_amount_mean"])
+    assert result.loc[2, "uid_prior_amount_mean"] == 15.0
+    changed_future = frame.copy()
+    changed_future.loc[2, "amount"] = 9999.0
+    repeated = add_point_in_time_features(changed_future)
+    pd.testing.assert_frame_equal(result.iloc[:2], repeated.iloc[:2])
 
 
 def test_unknown_model_candidate_is_rejected() -> None:

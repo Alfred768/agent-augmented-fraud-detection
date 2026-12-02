@@ -478,7 +478,7 @@ def harden_downstream(root: Path) -> None:
     notebook.cells[0].source = """# OPTIONAL 02 — Compare and freeze enriched traditional fraud models
 
 **Outcome:** consume OPTIONAL 01's verified real-world canonical dataset, compare
-four CPU-compatible time-aware model candidates over the expanded IEEE-CIS transaction
+six CPU-compatible time-aware model candidates over the expanded IEEE-CIS transaction
 feature contract, jointly select the best model/router on chronological validation,
 inspect its error/routing profile, and freeze the private Agent hand-off bundle."""
     notebook.cells[1].source = """## Input and expected result
@@ -486,7 +486,7 @@ inspect its error/routing profile, and freeze the private Agent hand-off bundle.
 Input is the regenerated private IEEE-CIS canonical Parquet in Drive. This Notebook does not
 download data and is independently runnable. It compares logistic regression,
 histogram gradient boosting with median imputation or native missing values,
-and random forest on the chronological validation
+random forest, and LightGBM with and without causal UID history and amount features on the chronological validation
 window. Router thresholds are derived from observed validation-score quantiles,
 not hard-coded probability values. It produces the selected model, diagnostics, predictions,
 split metadata, router policy, metrics, and `ieee-cis-upstream-v1`.
@@ -499,8 +499,8 @@ test results from being used to tune the reviewer.
 Historical anonymized benchmark performance is research evidence, not a production
 service-level claim. Kaggle's published first-place write-up used stronger boosted-tree
 ensembles, engineered client histories, and multiple validation windows. This controlled
-CPU experiment first tests whether preserving native IEEE missingness improves the
-number of fraud transactions reached within the same 20% review-capacity constraint;
+CPU experiment compares native IEEE missingness, causal UID history, and amount patterns within
+the same 20% review-capacity constraint;
 it does not treat Kaggle leaderboard AUC as directly comparable to this time split.
 See https://www.kaggle.com/solution-write-up-documentation ."""
     setup = _cell(notebook, "7243e13b").source
@@ -567,8 +567,10 @@ del tx_audit
 gc.collect()'''
     _cell(notebook, "8c8cb786").source = """## 3. Compare models and freeze the upstream winner
 
-All four candidates use the same point-in-time features, matured labels,
-chronological calibration window, validation cohort, and operating constraints.
+All six candidates use matured labels, the same chronological calibration and validation
+windows, and the same operating constraints. The two LightGBM candidates isolate the
+effect of eight source-inspired, point-in-time features; the other models use the
+earlier feature contract.
 To stay inside a standard Colab CPU runtime, source-native numeric fields are
 ranked using matured training rows only and capped at 256; base temporal and all
 declared categorical fields remain included. Validation and test never influence
@@ -576,7 +578,8 @@ this screening step.
 Selection first requires a feasible Router: review rate ≤ 20%, transaction-level
 fraud coverage ≥ 60%, block precision ≥ 80% when auto-blocking is used, and
 legitimate blocked value ≤ 1%.
-Feasible pairs are ranked by fraud-count coverage, fraud-value coverage, PR-AUC,
+Feasible pairs are ranked by fraud-count coverage, worst-half fraud coverage,
+fraud-value coverage, PR-AUC,
 then calibration loss. These are project research gates, not production SLAs.
 
 The test rows receive scores for the later frozen benchmark, but this Notebook
@@ -585,6 +588,14 @@ generated only for the selected model so later reviewer training never uses
 in-sample routing scores."""
     _cell(notebook, "00a89a1d").source = '''import os
 
+previous_metrics = (
+    json.loads((BASELINE / 'metrics.json').read_text())
+    if (BASELINE / 'metrics.json').is_file() else None
+)
+previous_manifest = (
+    json.loads((BASELINE / 'split_manifest.json').read_text())
+    if (BASELINE / 'split_manifest.json').is_file() else None
+)
 training_environment = os.environ.copy()
 training_environment.update({
     'PYTHONUNBUFFERED': '1',
@@ -614,6 +625,26 @@ if training_returncode != 0:
     )
 metrics = json.loads((BASELINE / 'metrics.json').read_text())
 manifest = json.loads((BASELINE / 'split_manifest.json').read_text())
+if previous_metrics is not None and previous_manifest is not None and (
+    previous_manifest['validation'] == manifest['validation']
+):
+    print('Previous vs current validation routing:')
+    display(pd.DataFrame({
+        'previous': {
+            'selected_model': previous_metrics['selected_model'],
+            'fraud_allowed_rows': previous_metrics['validation_routing']['fraud_allowed_rows'],
+            'fraud_count_coverage': previous_metrics['validation_routing']['fraud_count_coverage'],
+            'review_rate': previous_metrics['validation_routing']['review_rate'],
+            'average_precision': previous_metrics['validation']['average_precision'],
+        },
+        'current': {
+            'selected_model': metrics['selected_model'],
+            'fraud_allowed_rows': metrics['validation_routing']['fraud_allowed_rows'],
+            'fraud_count_coverage': metrics['validation_routing']['fraud_count_coverage'],
+            'review_rate': metrics['validation_routing']['review_rate'],
+            'average_precision': metrics['validation']['average_precision'],
+        },
+    }))
 assert 'fraud_count' not in manifest['test'] and 'fraud_prevalence' not in manifest['test']
 candidate_table = pd.DataFrame(metrics['candidate_validation']).T
 candidate_columns = [
@@ -622,7 +653,7 @@ candidate_columns = [
 ]
 print('Selected model:', metrics['selected_model'])
 print('Model discrimination metric:', metrics['selection_metric'])
-print('Joint selection: routed fraud count → routed fraud value → PR-AUC → calibration')
+print('Joint selection: routed fraud count → worst-half coverage → routed fraud value → PR-AUC → calibration')
 display(candidate_table[candidate_columns].sort_values(
     metrics['selection_metric'], ascending=False
 ))
@@ -631,10 +662,14 @@ for name, values in metrics['candidate_routing'].items():
     routing_rows.append({
         'model': name,
         'feasible': values['feasible'],
+        'feature_count': values.get('feature_count'),
         'review_rate': values.get('review_rate'),
         'fraud_value_coverage': values.get('fraud_value_coverage'),
         'fraud_count_coverage': values.get('fraud_count_coverage'),
         'fraud_allowed_rows': values.get('fraud_allowed_rows'),
+        'worst_period_fraud_coverage': values.get('worst_period_fraud_coverage'),
+        'early_review_rate': values.get('earlier_validation', {}).get('review_rate'),
+        'late_review_rate': values.get('later_validation', {}).get('review_rate'),
         'block_precision': values.get('block_precision'),
         'legitimate_value_block_rate': values.get('legitimate_value_block_rate'),
         'reason': values.get('reason'),
@@ -667,6 +702,15 @@ route_summary = validation_routed.groupby('route_action').agg(
 display(route_summary)
 display(pd.Series(metrics['validation_routing'], name='validation routing'))
 print('Fraud allowed without Agent review:', metrics['validation_routing']['fraud_allowed_rows'])
+binary_misses = validation_routed.loc[
+    validation_routed['is_fraud'].eq(1)
+    & validation_routed['upstream_score'].lt(metrics['operating_threshold'])
+]
+assert len(binary_misses) == metrics['validation']['false_negative']
+print('Binary false negatives by final route:')
+display(binary_misses['route_action'].value_counts().reindex(
+    ['allow', 'review', 'block'], fill_value=0
+).rename('fraud_rows').to_frame())
 validation_midpoint = pd.to_datetime(validation_routed['event_time'], utc=True).median()
 validation_routed['period'] = np.where(
     pd.to_datetime(validation_routed['event_time'], utc=True) <= validation_midpoint,

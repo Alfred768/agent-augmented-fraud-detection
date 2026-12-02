@@ -58,6 +58,19 @@ SUPPORTED_MODEL_CANDIDATES = (
     "hist_gradient_boosting",
     "hist_gradient_boosting_native",
     "random_forest",
+    "lightgbm",
+    "lightgbm_enriched",
+)
+
+DERIVED_NUMERIC_FEATURES = (
+    "event_day_index",
+    "amount_cents",
+    "customer_amount_ratio_24h",
+    "customer_amount_ratio_168h",
+    "terminal_amount_ratio_24h",
+    "uid_prior_count",
+    "uid_prior_amount_mean",
+    "uid_amount_ratio",
 )
 
 
@@ -141,6 +154,55 @@ def add_point_in_time_features(frame: pd.DataFrame) -> pd.DataFrame:
     result = frame.copy(deep=False)
     result["event_time"] = pd.to_datetime(result["event_time"], utc=True)
     result["event_hour"] = result["event_time"].dt.hour
+    result["event_day_index"] = (
+        (result["event_time"] - result["event_time"].min()).dt.total_seconds()
+        / 86_400.0
+    ).astype(np.float32)
+    result["amount_cents"] = (
+        result["amount"] - np.floor(result["amount"])
+    ).astype(np.float32)
+    for name, prior_mean in (
+        ("customer_amount_ratio_24h", "customer_prior_amount_mean_24h"),
+        ("customer_amount_ratio_168h", "customer_prior_amount_mean_168h"),
+        ("terminal_amount_ratio_24h", "terminal_prior_amount_mean_24h"),
+    ):
+        denominator = result[prior_mean].replace(0, np.nan)
+        result[name] = (
+            (result["amount"] / denominator)
+            .replace([np.inf, -np.inf], np.nan)
+            .astype(np.float32)
+        )
+    uid_fields = {"ieee_num_card1", "ieee_num_addr1", "ieee_num_d1"}
+    if uid_fields.issubset(result.columns):
+        # D1 is a source-relative account-age proxy. The anchor approximates the
+        # stable client key used by competition solutions, without treating it as
+        # a verified person or exposing the key itself to the model.
+        absolute_day = (
+            result["event_time"] - pd.Timestamp("1970-01-01", tz="UTC")
+        ).dt.total_seconds() / 86_400.0
+        uid_rows = pd.DataFrame({
+            "card1": result["ieee_num_card1"],
+            "addr1": result["ieee_num_addr1"],
+            "anchor": np.floor(absolute_day - result["ieee_num_d1"]),
+            "amount": result["amount"],
+        }, index=result.index)
+        valid = uid_rows[["card1", "addr1", "anchor"]].notna().all(axis=1)
+        grouped = uid_rows.loc[valid].groupby(
+            ["card1", "addr1", "anchor"], sort=False
+        )
+        counts = grouped.cumcount()
+        prior_sum = grouped["amount"].cumsum() - uid_rows.loc[valid, "amount"]
+        prior_mean = prior_sum.div(counts.replace(0, np.nan))
+        result["uid_prior_count"] = np.zeros(len(result), dtype=np.int32)
+        result.loc[valid, "uid_prior_count"] = counts.astype(np.int32)
+        result["uid_prior_amount_mean"] = np.nan
+        result.loc[valid, "uid_prior_amount_mean"] = prior_mean.astype(np.float32)
+        result["uid_amount_ratio"] = (
+            result["amount"] / result["uid_prior_amount_mean"].replace(0, np.nan)
+        ).replace([np.inf, -np.inf], np.nan).astype(np.float32)
+    else:
+        for name in ("uid_prior_count", "uid_prior_amount_mean", "uid_amount_ratio"):
+            result[name] = np.nan
     return result
 
 
@@ -166,7 +228,9 @@ def build_baseline_pipeline(
     # HGB can learn from missingness directly. Keep the old imputed variant as a
     # control so chronological validation, not an assumption, decides whether it helps.
     numeric_steps: list[tuple[str, object]] = (
-        [] if candidate_name == "hist_gradient_boosting_native"
+        []
+        if candidate_name == "hist_gradient_boosting_native"
+        or candidate_name.startswith("lightgbm")
         else [("imputer", SimpleImputer(strategy="median", add_indicator=False))]
     )
     if candidate_name == "logistic_regression":
@@ -214,6 +278,22 @@ def build_baseline_pipeline(
             class_weight="balanced_subsample",
             max_features="sqrt",
             n_jobs=random_forest_n_jobs,
+            random_state=random_state,
+        )
+    elif candidate_name.startswith("lightgbm"):
+        from lightgbm import LGBMClassifier
+
+        classifier = LGBMClassifier(
+            n_estimators=max_iter,
+            learning_rate=learning_rate,
+            num_leaves=max_leaf_nodes,
+            reg_lambda=l2_regularization,
+            min_child_samples=50,
+            max_bin=127,
+            colsample_bytree=0.8,
+            class_weight="balanced",
+            n_jobs=1,
+            verbosity=-1,
             random_state=random_state,
         )
     else:
