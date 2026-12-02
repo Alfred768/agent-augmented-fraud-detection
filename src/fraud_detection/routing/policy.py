@@ -92,6 +92,7 @@ def select_router_policy(
     block_threshold_candidates: list[float],
     review_lower_candidates: list[float],
     max_review_rate: float,
+    review_periods: pd.Series | None = None,
     max_legitimate_value_block_rate: float,
     minimum_fraud_count_coverage: float,
     minimum_block_precision: float,
@@ -107,6 +108,10 @@ def select_router_policy(
     required = {"upstream_score", "is_fraud", "amount"}
     if missing := required - set(validation.columns):
         raise ValueError(f"Router selection is missing columns: {sorted(missing)}")
+    if review_periods is not None and (
+        not review_periods.index.equals(validation.index) or review_periods.isna().any()
+    ):
+        raise ValueError("Review periods must align with validation rows and contain no nulls")
     fraud_value = float(
         validation.loc[validation["is_fraud"].eq(1), "amount"].sum()
     )
@@ -131,6 +136,10 @@ def select_router_policy(
             reviewed = actions.eq(RouteAction.REVIEW.value)
             blocked = actions.eq(RouteAction.BLOCK.value)
             review_rate = float(reviewed.mean())
+            maximum_period_review_rate = (
+                float(reviewed.groupby(review_periods).mean().max())
+                if review_periods is not None else review_rate
+            )
             legitimate_block_value = float(
                 validation.loc[blocked & validation["is_fraud"].eq(0), "amount"].sum()
             )
@@ -150,6 +159,8 @@ def select_router_policy(
             violations = []
             if review_rate > max_review_rate:
                 violations.append("max_review_rate")
+            if maximum_period_review_rate > max_review_rate:
+                violations.append("max_period_review_rate")
             if legitimate_block_rate > max_legitimate_value_block_rate:
                 violations.append("max_legitimate_value_block_rate")
             if count_coverage < minimum_fraud_count_coverage:
@@ -161,6 +172,7 @@ def select_router_policy(
                     "block_threshold": float(block_threshold),
                     "review_lower": float(review_lower),
                     "review_rate": review_rate,
+                    "max_period_review_rate": maximum_period_review_rate,
                     "fraud_value_coverage": coverage,
                     "fraud_count_coverage": count_coverage,
                     "legitimate_value_block_rate": legitimate_block_rate,

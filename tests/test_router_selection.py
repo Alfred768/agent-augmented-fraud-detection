@@ -87,3 +87,27 @@ def test_router_selection_reports_closest_failed_candidate() -> None:
             high_amount=10_000,
         )
 
+
+def test_router_selection_enforces_review_cap_in_each_period() -> None:
+    validation = pd.DataFrame({
+        "upstream_score": [0.9, 0.9, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+        "is_fraud": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+        "amount": [10.0] * 10,
+    })
+    periods = pd.Series(["early"] * 5 + ["late"] * 5)
+    selected = select_router_policy(
+        validation,
+        block_threshold_candidates=[1.0],
+        review_lower_candidates=[0.85, 0.95],
+        max_review_rate=0.20,
+        review_periods=periods,
+        max_legitimate_value_block_rate=0.0,
+        minimum_fraud_count_coverage=0.0,
+        minimum_block_precision=0.8,
+        burst_count_1h=4,
+        high_amount=10_000,
+    )
+    reviewed = selected.policy.apply(validation).eq("review")
+    assert reviewed.mean() <= 0.20
+    assert reviewed.groupby(periods).mean().max() <= 0.20
+

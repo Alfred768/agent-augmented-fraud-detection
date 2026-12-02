@@ -399,6 +399,13 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     candidate_routing: dict[str, dict[str, Any]] = {}
     best_candidate: tuple[tuple[float, ...], str, Any, Any] | None = None
     validation_midpoint = validation_frame["event_time"].median()
+    review_periods = pd.Series(
+        np.where(
+            validation_frame["event_time"].le(validation_midpoint),
+            "earlier_validation", "later_validation",
+        ),
+        index=validation_frame.index,
+    )
     for candidate_name in candidate_names:
         print(f"[4/7] Fitting candidate: {candidate_name}", flush=True)
         candidate_features = (
@@ -438,6 +445,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
                 block_threshold_candidates=block_candidates,
                 review_lower_candidates=review_candidates,
                 max_review_rate=float(router_config["max_review_rate"]),
+                review_periods=review_periods,
                 max_legitimate_value_block_rate=float(
                     router_config["max_legitimate_value_block_rate"]
                 ),

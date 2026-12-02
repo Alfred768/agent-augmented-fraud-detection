@@ -575,7 +575,8 @@ To stay inside a standard Colab CPU runtime, source-native numeric fields are
 ranked using matured training rows only and capped at 256; base temporal and all
 declared categorical fields remain included. Validation and test never influence
 this screening step.
-Selection first requires a feasible Router: review rate ≤ 20%, transaction-level
+Selection first requires a feasible Router: review rate ≤ 20% overall and in each
+half of validation, transaction-level
 fraud coverage ≥ 60%, block precision ≥ 80% when auto-blocking is used, and
 legitimate blocked value ≤ 1%.
 Feasible pairs are ranked by fraud-count coverage, worst-half fraud coverage,
@@ -726,7 +727,11 @@ for period, group in validation_routed.groupby('period', sort=True):
         'fraud_count_coverage': float(1 - (fraud & allowed).sum() / fraud.sum()),
         'review_rate': float(group['route_action'].eq('review').mean()),
     })
-display(pd.DataFrame(period_rows).set_index('period'))
+period_table = pd.DataFrame(period_rows).set_index('period')
+display(period_table)
+import yaml
+review_cap = float(yaml.safe_load(CONFIG.read_text())['router']['max_review_rate'])
+assert period_table['review_rate'].le(review_cap + 1e-12).all(), 'Review cap exceeded in a validation half'
 print(
     'Legitimate validation rows sent to Agent review:',
     metrics['validation_routing']['legitimate_review_rows'],
