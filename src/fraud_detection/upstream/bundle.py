@@ -86,14 +86,16 @@ def verify_upstream_bundle(bundle_dir: str | Path) -> dict[str, Any]:
 
     prediction_record = manifest["files"]["review_predictions"]
     predictions_path = bundle_dir / prediction_record["relative_path"]
-    _validate_prediction_contract(predictions_path, manifest["contract"])
+    prediction_rows = _validate_prediction_contract(
+        predictions_path, manifest["contract"]
+    )
     return {
         "bundle_id": manifest["bundle_id"],
         "verified": True,
         "manifest": str(manifest_path.resolve()),
         "manifest_sha256": sha256_file(manifest_path),
         "files": len(manifest["files"]),
-        "prediction_rows": len(pd.read_parquet(predictions_path, columns=["transaction_id"])),
+        "prediction_rows": prediction_rows,
     }
 
 
@@ -138,9 +140,9 @@ def sha256_file(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def _validate_prediction_contract(path: Path, contract: dict[str, Any]) -> None:
-    predictions = pd.read_parquet(path)
+def _validate_prediction_contract(path: Path, contract: dict[str, Any]) -> int:
     required_columns = set(contract["prediction_columns"])
+    predictions = pd.read_parquet(path, columns=sorted(required_columns))
     if missing := required_columns - set(predictions):
         raise ValueError(f"Review predictions are missing columns: {sorted(missing)}")
     if predictions["transaction_id"].astype(str).duplicated().any():
@@ -153,6 +155,7 @@ def _validate_prediction_contract(path: Path, contract: dict[str, Any]) -> None:
     required_splits = set(contract["required_splits"])
     if not required_splits <= observed_splits:
         raise ValueError(f"Review predictions are missing splits: {sorted(required_splits - observed_splits)}")
+    return len(predictions)
 
 
 def _file_record(path: Path, *, relative_to: Path) -> dict[str, Any]:

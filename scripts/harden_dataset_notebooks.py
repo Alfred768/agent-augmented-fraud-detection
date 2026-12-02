@@ -806,21 +806,46 @@ it establishes reproducibility, not present-day production validity."""
     setup_cell = _cell_containing(notebook, "CONFIG = PROJECT_ROOT / 'configs/upstream/")
     setup = setup_cell.source.replace(
         "configs/upstream/fraud_handbook_v1.yaml", "configs/upstream/ieee_cis_v1.yaml"
-    ).replace("upstream/fraud-handbook-upstream-v1", "upstream/ieee-cis-upstream-v1")
+    ).replace(
+        "upstream/fraud-handbook-upstream-v1", "upstream/ieee-cis-upstream-v1"
+    ).replace(
+        "f'{PROJECT_ROOT}[dev]'", "str(PROJECT_ROOT)"
+    )
     setup_cell.source = setup
+    verify_install_cell = _cell_containing(
+        notebook, "'install-upstream-bundle'"
+    )
+    verify_install_cell.source = '''install = subprocess.run([
+    sys.executable, '-m', 'fraud_detection.cli', 'install-upstream-bundle',
+    '--bundle-dir', str(BUNDLE_DIR), '--workspace-root', str(DRIVE_ROOT),
+], check=True, capture_output=True, text=True)
+installation = json.loads(install.stdout)
+assert installation['verified'] is True
+verification = installation
+display(pd.DataFrame([installation]))'''
     inspect_cell = _cell_containing(notebook, "CANONICAL = DRIVE_ROOT / bundle_config")
-    inspect = inspect_cell.source
-    inspect = inspect.replace(
-        "required_source_metadata = {'kind', 'contains_real_transactions', 'intended_use', 'prohibited_claim'}",
-        "required_source_metadata = {'kind', 'contains_real_transactions', 'provider', 'redistribution_policy'}",
-    ).replace(
-        "source['kind'] == 'synthetic_simulator_output'",
-        "source['kind'] == 'anonymized_real_world_ecommerce_transactions'",
-    ).replace(
-        "source['contains_real_transactions'] is False",
-        "source['contains_real_transactions'] is True",
-    ).replace("explicit synthetic-data contract", "explicit real-world-data contract")
-    inspect_cell.source = inspect
+    inspect_cell.source = '''CANONICAL = DRIVE_ROOT / bundle_config['required_files']['canonical_dataset']
+PREDICTIONS = DRIVE_ROOT / bundle_config['required_files']['review_predictions']
+
+# Bound memory: this gate needs only one canonical column and three prediction columns.
+canonical_time = pd.read_parquet(CANONICAL, columns=['event_time'])
+predictions = pd.read_parquet(
+    PREDICTIONS,
+    columns=['transaction_id', 'route_action', 'split'],
+)
+assert predictions['transaction_id'].astype(str).is_unique
+assert set(predictions['route_action']) <= {'allow', 'review', 'block'}
+assert {'train_oof', 'validation', 'test'} <= set(predictions['split'])
+
+safe = predictions.loc[predictions['split'].isin(['train_oof', 'validation'])]
+display(pd.crosstab(safe['split'], safe['route_action'], margins=True))
+display(pd.DataFrame([{
+    'canonical_rows': len(canonical_time),
+    'prediction_rows': len(predictions),
+    'start': canonical_time['event_time'].min(),
+    'end': canonical_time['event_time'].max(),
+    'bundle_manifest_sha256': verification['manifest_sha256'],
+}]))'''
     nbf.validate(notebook)
     nbf.write(notebook, path)
 

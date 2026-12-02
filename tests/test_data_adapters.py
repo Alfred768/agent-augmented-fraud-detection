@@ -1,3 +1,4 @@
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -150,4 +151,42 @@ def test_ieee_cis_adapter_builds_hashed_proxies_and_relative_timeline() -> None:
     assert ieee_cis_feature_name("P_emaildomain", kind="categorical") == (
         "ieee_cat_p_emaildomain"
     )
+
+
+def test_ieee_cis_adapter_adds_wide_features_without_fragmentation_warning() -> None:
+    numeric_columns = tuple(f"V{index}" for index in range(1, 151))
+    source_values = {
+        "TransactionID": [1001, 1002],
+        "isFraud": [0, 1],
+        "TransactionDT": [0, 1],
+        "TransactionAmt": [12.5, 99.0],
+        "ProductCD": ["W", "C"],
+        "card1": [1111, 2222],
+        "card2": [100, 200],
+        "card3": [150, 150],
+        "card4": ["visa", "mastercard"],
+        "card5": [226, 166],
+        "card6": ["debit", "credit"],
+        "addr1": [315, 325],
+        "addr2": [87, 87],
+        "P_emaildomain": ["example.com", "example.net"],
+        "R_emaildomain": ["receiver.test", "receiver.test"],
+        "DeviceType": ["desktop", "mobile"],
+        **{column: [1.0, 2.0] for column in numeric_columns},
+    }
+    source = pd.DataFrame(source_values)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", pd.errors.PerformanceWarning)
+        result = canonicalize_ieee_cis(
+            source,
+            timeline_origin="2018-01-01T00:00:00Z",
+            numeric_feature_columns=numeric_columns,
+        )
+
+    fragmentation_warnings = [
+        item for item in caught if issubclass(item.category, pd.errors.PerformanceWarning)
+    ]
+    assert fragmentation_warnings == []
+    assert len(result.filter(regex=r"^ieee_num_").columns) == len(numeric_columns)
 

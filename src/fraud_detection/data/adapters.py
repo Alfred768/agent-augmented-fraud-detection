@@ -166,21 +166,26 @@ def canonicalize_ieee_cis(
     result["label_available_time"] = result["event_time"] + pd.to_timedelta(
         label_delay_days, unit="D"
     )
-    for column in numeric_feature_columns:
-        output_name = ieee_cis_feature_name(column, kind="numeric")
-        result[output_name] = pd.to_numeric(source[column], errors="coerce").astype(
-            "float32"
-        )
-    for column in categorical_feature_columns:
-        output_name = ieee_cis_feature_name(column, kind="categorical")
-        result[output_name] = source[column].astype("string").fillna("missing")
-    extra_columns = [
-        ieee_cis_feature_name(column, kind="numeric")
-        for column in numeric_feature_columns
-    ] + [
-        ieee_cis_feature_name(column, kind="categorical")
-        for column in categorical_feature_columns
-    ]
+    numeric_features = pd.DataFrame(
+        {
+            ieee_cis_feature_name(column, kind="numeric"): pd.to_numeric(
+                source[column], errors="coerce"
+            ).astype("float32")
+            for column in numeric_feature_columns
+        },
+        index=source.index,
+    )
+    categorical_features = pd.DataFrame(
+        {
+            ieee_cis_feature_name(column, kind="categorical"): source[column]
+            .astype("string")
+            .fillna("missing")
+            for column in categorical_feature_columns
+        },
+        index=source.index,
+    )
+    result = pd.concat([result, numeric_features, categorical_features], axis=1)
+    extra_columns = [*numeric_features.columns, *categorical_features.columns]
     return validate_canonical(result[[*CANONICAL_COLUMNS, *extra_columns]])
 
 
