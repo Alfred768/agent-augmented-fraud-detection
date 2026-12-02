@@ -42,8 +42,9 @@ class TransactionEvent(BaseModel):
     amount: float = Field(ge=0, le=100_000_000)
     merchant_category: str = Field(min_length=1, max_length=128)
     channel: str = Field(min_length=1, max_length=64)
-    country: str = Field(min_length=2, max_length=8)
-    currency: str = Field(default="USD", min_length=3, max_length=3)
+    # IEEE-CIS uses an anonymous address proxy and does not disclose currency.
+    country: str = Field(min_length=2, max_length=64)
+    currency: str = Field(default="USD", min_length=3, max_length=16)
     payment_method: str | None = Field(default=None, max_length=64)
     destination_id: str | None = Field(default=None, max_length=128)
     device_id: str | None = Field(default=None, max_length=128)

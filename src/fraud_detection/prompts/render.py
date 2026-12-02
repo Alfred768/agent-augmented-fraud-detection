@@ -60,7 +60,12 @@ def iter_review_prompts(
     )
     for row in joined.itertuples(index=False):
         current = _event_from_row(row)
-        customer_history = list(histories[current.customer_id])
+        # Source timestamps can tie. A same-time event is not strictly prior,
+        # even when its transaction ID sorts before the current transaction.
+        customer_history = [
+            event for event in histories[current.customer_id]
+            if event.event_time < current.event_time
+        ]
         if getattr(row, "route_action", None) == "review":
             request = RiskDecisionRequest(
                 request_id=f"offline-{current.transaction_id}",

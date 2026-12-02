@@ -63,8 +63,8 @@ def test_prompt_builder_excludes_training_labels_unavailable_at_validation(tmp_p
         ]),
         "merchant_category": ["A"] * 4,
         "channel": ["web"] * 4,
-        "country": ["ZZ"] * 4,
-        "currency": ["USD"] * 4,
+        "country": ["anonymous_addr2:87"] * 4,
+        "currency": ["UNDISCLOSED"] * 4,
     })
     predictions = pd.DataFrame({
         "transaction_id": data["transaction_id"],
@@ -86,3 +86,34 @@ def test_prompt_builder_excludes_training_labels_unavailable_at_validation(tmp_p
     ))
     ids = [json.loads(line)["transaction_id"] for line in output_path.read_text().splitlines()]
     assert ids == ["mature", "validation"]
+
+
+def test_same_timestamp_customer_event_is_not_prompt_history() -> None:
+    class RecordingBuilder(_Builder):
+        def __init__(self) -> None:
+            self.requests = []
+
+        def build(self, request: object) -> PromptPackage:
+            self.requests.append(request)
+            return super().build(request)
+
+    timestamp = pd.Timestamp("2025-01-01T00:00:00Z")
+    transactions = pd.DataFrame({
+        "transaction_id": ["same-1", "same-2"],
+        "event_time": [timestamp, timestamp],
+        "customer_id": ["a", "a"],
+        "terminal_id": ["x", "x"],
+        "amount": [10.0, 20.0],
+        "is_fraud": [0, 1],
+        "country": ["anonymous_addr2:87"] * 2,
+        "currency": ["UNDISCLOSED"] * 2,
+    })
+    predictions = pd.DataFrame({
+        "transaction_id": transactions["transaction_id"],
+        "upstream_score": [0.5, 0.5],
+        "route_action": ["review", "review"],
+        "split": ["validation", "validation"],
+    })
+    builder = RecordingBuilder()
+    render_review_prompts(transactions, predictions, prompt_builder=builder)
+    assert [request.related_history for request in builder.requests] == [[], []]
