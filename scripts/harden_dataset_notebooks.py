@@ -506,32 +506,39 @@ service-level claim."""
             "import matplotlib.pyplot as plt\nimport numpy as np\nimport pandas as pd",
         )
     _cell(notebook, "7243e13b").source = setup
-    _cell(notebook, "2a822ba7").source = '''dataset_manifest = json.loads(DATASET_MANIFEST.read_text(encoding='utf-8'))
+    _cell(notebook, "2a822ba7").source = '''import pyarrow.parquet as pq
+
+dataset_manifest = json.loads(DATASET_MANIFEST.read_text(encoding='utf-8'))
 assert dataset_manifest['dataset_id'] == 'ieee-cis-vesta-real-v1'
 assert dataset_manifest['dataset_config']['source']['contains_real_transactions'] is True
-tx = pd.read_parquet(RAW)
-assert len(tx) == dataset_manifest['canonical']['rows'] == 590_540
-assert int(tx['is_fraud'].sum()) == dataset_manifest['canonical']['fraud_rows'] == 20_663
-assert list(tx.columns) == dataset_manifest['canonical']['columns']
+parquet_file = pq.ParquetFile(RAW)
+parquet_columns = parquet_file.schema.names
+assert parquet_file.metadata.num_rows == dataset_manifest['canonical']['rows'] == 590_540
+assert parquet_columns == dataset_manifest['canonical']['columns']
 feature_contract = dataset_manifest['canonical']['decision_time_feature_contract']
-numeric_source_features = tx.filter(regex=r'^ieee_num_').columns.tolist()
-categorical_source_features = tx.filter(regex=r'^ieee_cat_').columns.tolist()
+numeric_source_features = [name for name in parquet_columns if name.startswith('ieee_num_')]
+categorical_source_features = [name for name in parquet_columns if name.startswith('ieee_cat_')]
 assert len(numeric_source_features) == len(feature_contract['numeric_source_columns'])
 assert len(categorical_source_features) == len(feature_contract['categorical_source_columns'])
-display(tx.head())
+tx_audit = pd.read_parquet(
+    RAW,
+    columns=['transaction_id', 'event_time', 'customer_id', 'is_fraud'],
+)
+assert int(tx_audit['is_fraud'].sum()) == dataset_manifest['canonical']['fraud_rows'] == 20_663
+display(tx_audit.head())
 display(pd.Series({
-    'rows': len(tx), 'entity_proxies': tx.customer_id.nunique(),
-    'fraud_count': int(tx.is_fraud.sum()), 'fraud_rate': tx.is_fraud.mean(),
+    'rows': len(tx_audit), 'entity_proxies': tx_audit.customer_id.nunique(),
+    'fraud_count': int(tx_audit.is_fraud.sum()),
+    'fraud_rate': tx_audit.is_fraud.mean(),
     'numeric_source_features': len(numeric_source_features),
     'categorical_source_features': len(categorical_source_features),
-    'pseudo_start': tx.event_time.min(), 'pseudo_end': tx.event_time.max(),
+    'pseudo_start': tx_audit.event_time.min(),
+    'pseudo_end': tx_audit.event_time.max(),
 }))'''
-    _cell(notebook, "f3a76e68").source = '''tx['event_time'] = pd.to_datetime(tx['event_time'], utc=True)
-tx['label_available_time'] = pd.to_datetime(tx['label_available_time'], utc=True)
-tx['label_delay_days'] = (
-    tx.label_available_time - tx.event_time
-).dt.total_seconds() / 86400
-weekly = tx.groupby(tx.event_time.dt.to_period('W').astype(str)).agg(
+    _cell(notebook, "f3a76e68").source = '''tx_audit['event_time'] = pd.to_datetime(
+    tx_audit['event_time'], utc=True
+)
+weekly = tx_audit.groupby(tx_audit.event_time.dt.to_period('W').astype(str)).agg(
     transactions=('transaction_id', 'size'),
     fraud_rate=('is_fraud', 'mean'),
 )
@@ -547,11 +554,19 @@ for axis in axes:
     axis.grid(axis='y', alpha=0.25)
 plt.tight_layout()
 display(weekly.describe())
-display(tx.label_delay_days.describe())'''
+
+# Release the audit slice before the isolated training subprocess loads the wide table.
+import gc
+del tx_audit
+gc.collect()'''
     _cell(notebook, "8c8cb786").source = """## 3. Compare models and freeze the upstream winner
 
 All three candidates use the same point-in-time features, matured labels,
 chronological calibration window, validation cohort, and operating constraints.
+To stay inside a standard Colab CPU runtime, source-native numeric fields are
+ranked using matured training rows only and capped at 256; base temporal and all
+declared categorical fields remain included. Validation and test never influence
+this screening step.
 Selection first requires a feasible Router: review rate ≤ 20%, transaction-level
 fraud coverage ≥ 60%, block precision ≥ 80% when auto-blocking is used, and
 legitimate blocked value ≤ 1%.
@@ -562,10 +577,35 @@ The test rows receive scores for the later frozen benchmark, but this Notebook
 does not read or summarize their labels. Expanding-window out-of-fold scores are
 generated only for the selected model so later reviewer training never uses
 in-sample routing scores."""
-    _cell(notebook, "00a89a1d").source = '''subprocess.run([
+    _cell(notebook, "00a89a1d").source = '''import os
+
+training_environment = os.environ.copy()
+training_environment.update({
+    'PYTHONUNBUFFERED': '1',
+    'OMP_NUM_THREADS': '1',
+    'OPENBLAS_NUM_THREADS': '1',
+    'MKL_NUM_THREADS': '1',
+    'NUMEXPR_NUM_THREADS': '1',
+    'LOKY_MAX_CPU_COUNT': '2',
+})
+training_process = subprocess.Popen([
     sys.executable, '-m', 'fraud_detection.cli', 'train-baseline',
     '--config', str(CONFIG), '--data', str(RAW), '--artifacts-dir', str(BASELINE),
-], check=True)
+], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+   env=training_environment)
+assert training_process.stdout is not None
+for output_line in training_process.stdout:
+    print(output_line, end='')
+training_returncode = training_process.wait()
+if training_returncode == -9:
+    raise MemoryError(
+        'The training subprocess was killed by the Colab OOM killer. '
+        'The last completed [n/7] stage printed above identifies the pressure point.'
+    )
+if training_returncode != 0:
+    raise RuntimeError(
+        f'train-baseline failed with return code {training_returncode}'
+    )
 metrics = json.loads((BASELINE / 'metrics.json').read_text())
 manifest = json.loads((BASELINE / 'split_manifest.json').read_text())
 candidate_table = pd.DataFrame(metrics['candidate_validation']).T

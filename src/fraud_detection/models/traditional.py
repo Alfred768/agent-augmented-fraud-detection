@@ -60,14 +60,30 @@ SUPPORTED_MODEL_CANDIDATES = (
 )
 
 
-def resolve_feature_columns(frame: pd.DataFrame) -> FeatureColumns:
-    """Combine stable temporal features with source-native decision-time fields."""
+def resolve_feature_columns(
+    frame: pd.DataFrame,
+    *,
+    labels: pd.Series | None = None,
+    max_source_numeric_features: int | None = None,
+) -> FeatureColumns:
+    """Combine stable features with training-only screened source-native fields."""
     missing = set(DEFAULT_FEATURES.all) - set(frame.columns)
     if missing:
         raise ValueError(f"Model frame is missing required base features: {sorted(missing)}")
     source_numeric = sorted(
         column for column in frame.columns if column.startswith(IEEE_CIS_NUMERIC_PREFIX)
     )
+    if max_source_numeric_features is not None:
+        if max_source_numeric_features < 1:
+            raise ValueError("max_source_numeric_features must be positive")
+        if labels is None:
+            raise ValueError("labels are required when screening source numeric features")
+        source_numeric = _screen_numeric_features(
+            frame,
+            labels,
+            source_numeric,
+            maximum=max_source_numeric_features,
+        )
     source_categorical = sorted(
         column
         for column in frame.columns
@@ -79,8 +95,42 @@ def resolve_feature_columns(frame: pd.DataFrame) -> FeatureColumns:
     )
 
 
+def _screen_numeric_features(
+    frame: pd.DataFrame,
+    labels: pd.Series,
+    candidates: list[str],
+    *,
+    maximum: int,
+) -> list[str]:
+    """Rank wide numeric features on matured training rows without validation leakage."""
+    label_values = labels.to_numpy(dtype=np.int8, copy=False)
+    if len(label_values) != len(frame) or set(np.unique(label_values)) != {0, 1}:
+        raise ValueError("Feature screening requires aligned binary training labels")
+    fraud = label_values == 1
+    legitimate = ~fraud
+    ranked: list[tuple[float, str]] = []
+    for column in candidates:
+        values = frame[column].to_numpy(dtype=np.float32, na_value=np.nan, copy=False)
+        finite = np.isfinite(values)
+        if finite.sum() < 2:
+            score = float("-inf")
+        else:
+            fraud_values = values[fraud & finite]
+            legitimate_values = values[legitimate & finite]
+            if not len(fraud_values) or not len(legitimate_values):
+                score = float("-inf")
+            else:
+                scale = float(np.nanstd(values[finite]))
+                effect = abs(float(fraud_values.mean() - legitimate_values.mean()))
+                coverage = float(finite.mean())
+                score = effect / (scale + 1e-6) * np.sqrt(coverage)
+        ranked.append((score, column))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [column for _, column in ranked[:maximum]]
+
+
 def add_point_in_time_features(frame: pd.DataFrame) -> pd.DataFrame:
-    result = frame.copy()
+    result = frame.copy(deep=False)
     result["event_time"] = pd.to_datetime(result["event_time"], utc=True)
     result["event_hour"] = result["event_time"].dt.hour
     return result
@@ -97,6 +147,7 @@ def build_baseline_pipeline(
     random_forest_n_estimators: int = 160,
     random_forest_max_depth: int = 18,
     random_forest_min_samples_leaf: int = 20,
+    random_forest_n_jobs: int = 1,
     features: FeatureColumns = DEFAULT_FEATURES,
 ) -> Pipeline:
     if candidate_name not in SUPPORTED_MODEL_CANDIDATES:
@@ -116,12 +167,14 @@ def build_baseline_pipeline(
             sparse_output=True,
             min_frequency=50,
             max_categories=64,
+            dtype=np.float32,
         )
     else:
         categorical_encoder = OrdinalEncoder(
             handle_unknown="use_encoded_value",
             unknown_value=-1,
             encoded_missing_value=-1,
+            dtype=np.float32,
         )
     categorical_pipeline = Pipeline(
         [
@@ -149,7 +202,7 @@ def build_baseline_pipeline(
             min_samples_leaf=random_forest_min_samples_leaf,
             class_weight="balanced_subsample",
             max_features="sqrt",
-            n_jobs=-1,
+            n_jobs=random_forest_n_jobs,
             random_state=random_state,
         )
     else:

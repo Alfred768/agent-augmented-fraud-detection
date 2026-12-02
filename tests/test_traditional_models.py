@@ -46,6 +46,7 @@ def test_expanding_oof_keeps_dataframe_chunks() -> None:
     features, labels = _training_frame(rows=400)
     event_time = pd.date_range("2025-01-01", periods=len(features), freq="min", tz="UTC")
     features["transaction_id"] = [f"tx-{index}" for index in range(len(features))]
+    features["customer_id"] = [f"customer-{index % 20}" for index in range(len(features))]
     features["event_time"] = event_time
     features["label_available_time"] = event_time
     features["is_fraud"] = labels
@@ -76,3 +77,17 @@ def test_feature_resolver_includes_ieee_decision_time_features() -> None:
     resolved = resolve_feature_columns(features)
     assert "ieee_num_c1" in resolved.numeric
     assert "ieee_cat_m1" in resolved.categorical
+
+
+def test_feature_resolver_screens_numeric_features_using_training_labels() -> None:
+    features, labels = _training_frame(rows=100)
+    features["ieee_num_signal"] = labels.astype(float)
+    features["ieee_num_noise_a"] = np.arange(100, dtype=float) % 3
+    features["ieee_num_noise_b"] = np.arange(100, dtype=float) % 7
+    resolved = resolve_feature_columns(
+        features,
+        labels=pd.Series(labels),
+        max_source_numeric_features=1,
+    )
+    assert "ieee_num_signal" in resolved.numeric
+    assert "ieee_num_noise_a" not in resolved.numeric

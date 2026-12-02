@@ -34,7 +34,24 @@ class RouterPolicy:
         return RouteAction.ALLOW
 
     def apply(self, frame: pd.DataFrame) -> pd.Series:
-        return frame.apply(self.decide, axis=1).astype(str)
+        scores = frame["upstream_score"].astype(float)
+        blocked = scores.ge(self.upstream_block_threshold)
+        customer_counts = frame.get(
+            "customer_prior_count_1h", pd.Series(0, index=frame.index)
+        ).astype(float)
+        amounts = frame.get("amount", pd.Series(0.0, index=frame.index)).astype(float)
+        behavioral_trigger = customer_counts.ge(self.burst_count_1h) | amounts.ge(
+            self.high_amount
+        )
+        reviewed = ~blocked & (
+            scores.ge(self.review_score_lower) | behavioral_trigger
+        )
+        actions = np.select(
+            [blocked.to_numpy(), reviewed.to_numpy()],
+            [RouteAction.BLOCK.value, RouteAction.REVIEW.value],
+            default=RouteAction.ALLOW.value,
+        )
+        return pd.Series(actions, index=frame.index, dtype="string").astype(str)
 
 
 @dataclass(frozen=True)
