@@ -16,6 +16,7 @@ def _transactions() -> pd.DataFrame:
             "country": ["US", "US", "GB"],
             "merchant_category": ["grocery", "grocery", "travel"],
             "channel": ["card_present", "card_present", "card_not_present"],
+            "ieee_num_v1": [1.0, 2.0, 3.0],
         }
     )
 
@@ -25,6 +26,7 @@ def test_current_transaction_is_excluded_from_its_history() -> None:
     assert features.loc[0, "customer_prior_count_1h"] == 0
     assert features.loc[1, "customer_prior_count_1h"] == 1
     assert features.loc[1, "customer_prior_amount_mean_1h"] == 10.0
+    assert features["ieee_num_v1"].tolist() == [1.0, 2.0, 3.0]
 
 
 def test_future_transaction_does_not_change_past_features() -> None:

@@ -7,6 +7,7 @@ from fraud_detection.models.traditional import (
     DEFAULT_FEATURES,
     SUPPORTED_MODEL_CANDIDATES,
     build_baseline_pipeline,
+    resolve_feature_columns,
 )
 
 
@@ -60,8 +61,18 @@ def test_expanding_oof_keeps_dataframe_chunks() -> None:
         features,
         model_config,
         "logistic_regression",
+        DEFAULT_FEATURES,
         n_chunks=4,
     )
     assert len(result) == 300
     assert result["split"].eq("train_oof").all()
     assert result["upstream_score"].between(0, 1).all()
+
+
+def test_feature_resolver_includes_ieee_decision_time_features() -> None:
+    features, _ = _training_frame(rows=5)
+    features["ieee_num_c1"] = [1.0, 2.0, np.nan, 3.0, 4.0]
+    features["ieee_cat_m1"] = ["T", "F", None, "T", "F"]
+    resolved = resolve_feature_columns(features)
+    assert "ieee_num_c1" in resolved.numeric
+    assert "ieee_cat_m1" in resolved.categorical

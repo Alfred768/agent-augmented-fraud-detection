@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+import numpy as np
 import pandas as pd
 
 
@@ -42,7 +43,30 @@ class RouterSelection:
     review_rate: float
     upstream_block_rate: float
     fraud_value_covered_by_block_or_review: float
+    fraud_count_covered_by_block_or_review: float
     legitimate_value_block_rate: float
+    block_precision: float | None
+
+
+def quantile_threshold_candidates(
+    scores: pd.Series | np.ndarray,
+    quantiles: list[float],
+) -> list[float]:
+    """Convert validation score quantiles into observed, calibrated thresholds."""
+    values = np.asarray(scores, dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError("Router scores must be finite")
+    if not quantiles or any(value <= 0 or value > 1 for value in quantiles):
+        raise ValueError("Router quantiles must be greater than zero and at most one")
+    thresholds = {
+        (
+            float(np.nextafter(values.max(), np.inf))
+            if value == 1.0
+            else float(np.quantile(values, value))
+        )
+        for value in quantiles
+    }
+    return sorted(thresholds)
 
 
 def select_router_policy(
@@ -52,6 +76,8 @@ def select_router_policy(
     review_lower_candidates: list[float],
     max_review_rate: float,
     max_legitimate_value_block_rate: float,
+    minimum_fraud_count_coverage: float,
+    minimum_block_precision: float,
     burst_count_1h: int,
     high_amount: float,
 ) -> RouterSelection:
@@ -67,10 +93,12 @@ def select_router_policy(
     fraud_value = float(
         validation.loc[validation["is_fraud"].eq(1), "amount"].sum()
     )
+    fraud_rows = int(validation["is_fraud"].eq(1).sum())
     legitimate_value = float(
         validation.loc[validation["is_fraud"].eq(0), "amount"].sum()
     )
-    best: tuple[tuple[float, float, float], RouterSelection] | None = None
+    best: tuple[tuple[float, float, float, float], RouterSelection] | None = None
+    audits: list[dict[str, float | None | list[str]]] = []
     for block_threshold in block_threshold_candidates:
         for review_lower in review_lower_candidates:
             if review_lower >= block_threshold:
@@ -92,27 +120,71 @@ def select_router_policy(
             legitimate_block_rate = (
                 legitimate_block_value / legitimate_value if legitimate_value else 0.0
             )
-            if (
-                review_rate > max_review_rate
-                or legitimate_block_rate > max_legitimate_value_block_rate
-            ):
-                continue
+            blocked_fraud_rows = int((blocked & validation["is_fraud"].eq(1)).sum())
+            blocked_rows = int(blocked.sum())
+            block_precision = blocked_fraud_rows / blocked_rows if blocked_rows else None
             covered = blocked | reviewed
+            covered_fraud_rows = int((covered & validation["is_fraud"].eq(1)).sum())
+            count_coverage = covered_fraud_rows / fraud_rows if fraud_rows else 0.0
             covered_fraud_value = float(
                 validation.loc[covered & validation["is_fraud"].eq(1), "amount"].sum()
             )
             coverage = covered_fraud_value / fraud_value if fraud_value else 0.0
+            violations = []
+            if review_rate > max_review_rate:
+                violations.append("max_review_rate")
+            if legitimate_block_rate > max_legitimate_value_block_rate:
+                violations.append("max_legitimate_value_block_rate")
+            if count_coverage < minimum_fraud_count_coverage:
+                violations.append("minimum_fraud_count_coverage")
+            if block_precision is not None and block_precision < minimum_block_precision:
+                violations.append("minimum_block_precision")
+            audits.append(
+                {
+                    "block_threshold": float(block_threshold),
+                    "review_lower": float(review_lower),
+                    "review_rate": review_rate,
+                    "fraud_value_coverage": coverage,
+                    "fraud_count_coverage": count_coverage,
+                    "legitimate_value_block_rate": legitimate_block_rate,
+                    "block_precision": block_precision,
+                    "violations": violations,
+                }
+            )
+            if violations:
+                continue
             selection = RouterSelection(
                 policy=policy,
                 review_rate=review_rate,
                 upstream_block_rate=float(blocked.mean()),
                 fraud_value_covered_by_block_or_review=coverage,
+                fraud_count_covered_by_block_or_review=count_coverage,
                 legitimate_value_block_rate=legitimate_block_rate,
+                block_precision=block_precision,
             )
-            objective = (coverage, -review_rate, float(block_threshold))
+            objective = (
+                coverage,
+                count_coverage,
+                -review_rate,
+                float(block_threshold),
+            )
             if best is None or objective > best[0]:
                 best = (objective, selection)
     if best is None:
-        raise ValueError("No router policy satisfies the declared validation constraints")
+        if not audits:
+            raise ValueError("No valid router threshold pairs were generated")
+        closest = max(
+            audits,
+            key=lambda audit: (
+                -len(audit["violations"]),
+                float(audit["fraud_value_coverage"]),
+                float(audit["fraud_count_coverage"]),
+                -float(audit["review_rate"]),
+            ),
+        )
+        raise ValueError(
+            "No router policy satisfies the declared validation constraints. "
+            f"Closest candidate: {closest}"
+        )
     return best[1]
 

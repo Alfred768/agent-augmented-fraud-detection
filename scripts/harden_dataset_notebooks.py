@@ -300,12 +300,32 @@ raw_file_manifest = pd.DataFrame([
     for name, contract in file_contracts.items()
 ])
 display(raw_file_manifest)'''
-    _cell(notebook, "native-load-heading").source = """## Step 3 — Load only the required columns and validate the native tables
+    _cell(notebook, "native-load-heading").source = """## Step 3 — Load decision-time transaction features and validate the native tables
 
-The train transaction table owns the label and amount; identity tables are joined
-by `TransactionID`. Test is checked as a complete unlabeled inference snapshot.
-Exact source counts and timeline bounds are gates, not informational prints."""
-    _cell(notebook, "load-native").source = '''tx_columns = canonical_config['transaction_columns']
+The train transaction table owns the label, amount, and expanded `card/addr/dist/C/D/V/M`
+feature groups. Identity fields remain available for schema inspection, but undocumented
+`id_*` and `DeviceInfo` fields are deliberately excluded from model features because
+their real authorization-time availability is unknown. Exact counts and bounds are gates."""
+    _cell(notebook, "load-native").source = '''decision_features = canonical_config['decision_time_features']
+
+
+def expand_source_columns(spec: dict) -> tuple[list[str], list[str]]:
+    numeric = list(spec['numeric_explicit'])
+    for prefix, bounds in spec['numeric_ranges'].items():
+        start, stop = (int(value) for value in bounds)
+        numeric.extend(f'{prefix}{index}' for index in range(start, stop + 1))
+    categorical = list(spec['categorical_explicit'])
+    return numeric, categorical
+
+
+numeric_source_columns, categorical_source_columns = expand_source_columns(
+    decision_features
+)
+tx_columns = list(dict.fromkeys([
+    *canonical_config['transaction_columns'],
+    *numeric_source_columns,
+    *categorical_source_columns,
+]))
 identity_columns = canonical_config['identity_columns']
 transactions = pd.read_csv(RAW_DIR / 'train_transaction.csv', usecols=tx_columns)
 identities = pd.read_csv(RAW_DIR / 'train_identity.csv', usecols=identity_columns)
@@ -340,6 +360,8 @@ native_transactions = transactions.merge(
 assert len(native_transactions) == len(transactions)
 display(native_transactions.head())
 print('Train rows with identity data:', int(native_transactions['DeviceType'].notna().sum()))
+print('Decision-time numeric source features:', len(numeric_source_columns))
+print('Decision-time categorical source features:', len(categorical_source_columns))
 print('Verified unlabeled test rows:', len(test_transactions))
 del test_transactions, test_identities'''
     _cell(notebook, "quality-heading").source = """## Step 4 — Inspect real temporal coverage and class imbalance
@@ -369,8 +391,12 @@ canonical_transactions = canonicalize_ieee_cis(
     label_delay_days=int(canonical_config['assumed_label_delay_days']),
     customer_proxy_columns=tuple(canonical_config['customer_proxy_columns']),
     terminal_proxy_columns=tuple(canonical_config['terminal_proxy_columns']),
+    numeric_feature_columns=tuple(numeric_source_columns),
+    categorical_feature_columns=tuple(categorical_source_columns),
 )
-assert tuple(canonical_transactions.columns) == CANONICAL_COLUMNS
+assert tuple(canonical_transactions.columns[:len(CANONICAL_COLUMNS)]) == CANONICAL_COLUMNS
+assert len(canonical_transactions.filter(regex=r'^ieee_num_').columns) == len(numeric_source_columns)
+assert len(canonical_transactions.filter(regex=r'^ieee_cat_').columns) == len(categorical_source_columns)
 assert len(canonical_transactions) == len(transactions)
 assert int(canonical_transactions['is_fraud'].sum()) == int(source_config['expected_fraud_rows'])
 display(canonical_transactions.head())
@@ -399,6 +425,11 @@ manifest = {
         'event_time_min': canonical_transactions['event_time'].min().isoformat(),
         'event_time_max': canonical_transactions['event_time'].max().isoformat(),
         'columns': list(canonical_transactions.columns),
+        'decision_time_feature_contract': {
+            'numeric_source_columns': numeric_source_columns,
+            'categorical_source_columns': categorical_source_columns,
+            'identity_features_excluded_from_model': ['id_*', 'DeviceInfo'],
+        },
         'dtypes': {name: str(dtype) for name, dtype in canonical_transactions.dtypes.items()},
     },
 }
@@ -421,6 +452,11 @@ assert saved_manifest['canonical']['sha256'] == sha256_file(CANONICAL_PATH)
 assert saved_manifest['dataset_config']['source']['contains_real_transactions'] is True
 assert {row['file'] for row in saved_manifest['source_files']} == set(file_contracts)
 assert sum(not row['labeled'] for row in saved_manifest['source_files']) == 2
+feature_contract = saved_manifest['canonical']['decision_time_feature_contract']
+assert len(feature_contract['numeric_source_columns']) == len(numeric_source_columns)
+assert len(feature_contract['categorical_source_columns']) == len(categorical_source_columns)
+assert len(saved.filter(regex=r'^ieee_num_').columns) == len(numeric_source_columns)
+assert len(saved.filter(regex=r'^ieee_cat_').columns) == len(categorical_source_columns)
 print('PASS — verified real-world canonical dataset is ready for OPTIONAL 02')'''
     _cell(notebook, "next-steps").source = """## Next step and evidence boundary
 
@@ -439,18 +475,19 @@ authorized production population."""
 def harden_downstream(root: Path) -> None:
     path = root / "notebooks/optional/02_traditional_fraud.ipynb"
     notebook = nbf.read(path, as_version=4)
-    notebook.cells[0].source = """# OPTIONAL 02 — Compare and freeze traditional fraud models
+    notebook.cells[0].source = """# OPTIONAL 02 — Compare and freeze enriched traditional fraud models
 
 **Outcome:** consume OPTIONAL 01's verified real-world canonical dataset, compare
-three CPU-compatible time-aware models, select one on validation PR-AUC, inspect
-its error/routing profile, and freeze the private upstream bundle required by the
-Agent and Qwen track."""
+three CPU-compatible time-aware models over the expanded IEEE-CIS transaction
+feature contract, jointly select the best model/router on chronological validation,
+inspect its error/routing profile, and freeze the private Agent hand-off bundle."""
     notebook.cells[1].source = """## Input and expected result
 
-Input is the private IEEE-CIS canonical Parquet in Drive. This Notebook does not
+Input is the regenerated private IEEE-CIS canonical Parquet in Drive. This Notebook does not
 download data and is independently runnable. It compares logistic regression,
 histogram gradient boosting, and random forest on the chronological validation
-window. It produces the selected model, validation diagnostics, predictions,
+window. Router thresholds are derived from observed validation-score quantiles,
+not hard-coded probability values. It produces the selected model, diagnostics, predictions,
 split metadata, router policy, metrics, and `ieee-cis-upstream-v1`.
 
 The final test labels remain procedurally sealed here. Notebook 07 opens them once
@@ -476,10 +513,17 @@ tx = pd.read_parquet(RAW)
 assert len(tx) == dataset_manifest['canonical']['rows'] == 590_540
 assert int(tx['is_fraud'].sum()) == dataset_manifest['canonical']['fraud_rows'] == 20_663
 assert list(tx.columns) == dataset_manifest['canonical']['columns']
+feature_contract = dataset_manifest['canonical']['decision_time_feature_contract']
+numeric_source_features = tx.filter(regex=r'^ieee_num_').columns.tolist()
+categorical_source_features = tx.filter(regex=r'^ieee_cat_').columns.tolist()
+assert len(numeric_source_features) == len(feature_contract['numeric_source_columns'])
+assert len(categorical_source_features) == len(feature_contract['categorical_source_columns'])
 display(tx.head())
 display(pd.Series({
     'rows': len(tx), 'entity_proxies': tx.customer_id.nunique(),
     'fraud_count': int(tx.is_fraud.sum()), 'fraud_rate': tx.is_fraud.mean(),
+    'numeric_source_features': len(numeric_source_features),
+    'categorical_source_features': len(categorical_source_features),
     'pseudo_start': tx.event_time.min(), 'pseudo_end': tx.event_time.max(),
 }))'''
     _cell(notebook, "f3a76e68").source = '''tx['event_time'] = pd.to_datetime(tx['event_time'], utc=True)
@@ -508,8 +552,11 @@ display(tx.label_delay_days.describe())'''
 
 All three candidates use the same point-in-time features, matured labels,
 chronological calibration window, validation cohort, and operating constraints.
-Because fraud is rare, selection uses validation average precision (PR-AUC), not
-raw accuracy. Thresholds and router capacity are also selected only on validation.
+Selection first requires a feasible Router: review rate ≤ 20%, transaction-level
+fraud coverage ≥ 60%, block precision ≥ 80% when auto-blocking is used, and
+legitimate blocked value ≤ 1%.
+Feasible pairs are ranked by fraud-value coverage, fraud-count coverage, PR-AUC,
+then calibration loss. These are project research gates, not production SLAs.
 
 The test rows receive scores for the later frozen benchmark, but this Notebook
 does not read or summarize their labels. Expanding-window out-of-fold scores are
@@ -527,10 +574,25 @@ candidate_columns = [
     'false_positive', 'false_negative', 'dollar_weighted_recall', 'brier_score',
 ]
 print('Selected model:', metrics['selected_model'])
-print('Selection metric:', metrics['selection_metric'])
+print('Model discrimination metric:', metrics['selection_metric'])
+print('Joint selection: routed fraud value → routed fraud count → PR-AUC → calibration')
 display(candidate_table[candidate_columns].sort_values(
     metrics['selection_metric'], ascending=False
 ))
+routing_rows = []
+for name, values in metrics['candidate_routing'].items():
+    routing_rows.append({
+        'model': name,
+        'feasible': values['feasible'],
+        'review_rate': values.get('review_rate'),
+        'fraud_value_coverage': values.get('fraud_value_coverage'),
+        'fraud_count_coverage': values.get('fraud_count_coverage'),
+        'block_precision': values.get('block_precision'),
+        'legitimate_value_block_rate': values.get('legitimate_value_block_rate'),
+        'reason': values.get('reason'),
+    })
+candidate_routing_table = pd.DataFrame(routing_rows).set_index('model')
+display(candidate_routing_table)
 display(pd.DataFrame(manifest).T)'''
     _cell(notebook, "f708f561").source = '''routed = pd.read_parquet(BASELINE / 'review_predictions.parquet')
 validation_routed = routed.loc[routed['split'].eq('validation')].copy()
@@ -602,6 +664,19 @@ axes[1].set_title(f"Selected model confusion matrix: {metrics['selected_model']}
 fig.colorbar(image, ax=axes[1], fraction=0.046)
 plt.tight_layout()
 
+feasible_routing = candidate_routing_table.loc[
+    candidate_routing_table['feasible'],
+    ['review_rate', 'fraud_count_coverage', 'fraud_value_coverage', 'block_precision'],
+]
+if not feasible_routing.empty:
+    axis = feasible_routing.plot.bar(figsize=(10, 5), ylim=(0, 1))
+    axis.set_title('Feasible model/router pairs on chronological validation')
+    axis.set_xlabel('Model')
+    axis.set_ylabel('Rate')
+    axis.tick_params(axis='x', rotation=20)
+    axis.grid(axis='y', alpha=0.25)
+    plt.tight_layout()
+
 precision, recall, _ = precision_recall_curve(
     validation_routed['is_fraud'], validation_routed['upstream_score']
 )
@@ -624,6 +699,25 @@ axes[1].set_xlabel('Route action')
 axes[1].set_ylabel('Transactions')
 axes[1].tick_params(axis='x', rotation=0)
 axes[1].grid(axis='y', alpha=0.25)
+plt.tight_layout()
+
+router_details = json.loads((BASELINE / 'router_policy.json').read_text())
+lower = router_details['policy']['review_score_lower']
+upper = router_details['policy']['upstream_block_threshold']
+fig, axis = plt.subplots(figsize=(11, 5))
+for label, color, name in [(0, '#72B7B2', 'Legitimate'), (1, '#E45756', 'Fraud')]:
+    values = validation_routed.loc[
+        validation_routed['is_fraud'].eq(label), 'upstream_score'
+    ]
+    axis.hist(values, bins=60, density=True, alpha=0.50, color=color, label=name)
+axis.axvline(lower, color='#F2CF5B', linewidth=2, label='Review lower threshold')
+axis.axvline(upper, color='#B279A2', linewidth=2, label='Block threshold')
+axis.set_yscale('log')
+axis.set_title('Calibrated validation-score distributions and selected Router thresholds')
+axis.set_xlabel('Fraud score')
+axis.set_ylabel('Density (log scale)')
+axis.legend()
+axis.grid(axis='y', alpha=0.25)
 plt.tight_layout()'''
     )
     diagnostics_code["id"] = "traditional-validation-plots"
@@ -686,6 +780,9 @@ print('Agent-track input:', BUNDLE_DIR)'''
   Agent accuracy, precision, recall, false positives, false negatives, and value recall.
 - The split is chronological on the source-relative timeline.
 - Entity IDs are hashed masked-field proxies, not known people or merchants.
+- The expanded IEEE transaction fields improve this offline benchmark, but the
+  saved model is not deployable until the same fields are proven available at
+  authorization time and the online feature pipeline reproduces them exactly.
 - Production use still requires authorized in-domain data, recalibration, drift
   monitoring, and a policy/cost review."""
     nbf.validate(notebook)

@@ -9,7 +9,12 @@ from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassif
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
+
+from fraud_detection.data.adapters import (
+    IEEE_CIS_CATEGORICAL_PREFIX,
+    IEEE_CIS_NUMERIC_PREFIX,
+)
 
 
 @dataclass(frozen=True)
@@ -55,6 +60,25 @@ SUPPORTED_MODEL_CANDIDATES = (
 )
 
 
+def resolve_feature_columns(frame: pd.DataFrame) -> FeatureColumns:
+    """Combine stable temporal features with source-native decision-time fields."""
+    missing = set(DEFAULT_FEATURES.all) - set(frame.columns)
+    if missing:
+        raise ValueError(f"Model frame is missing required base features: {sorted(missing)}")
+    source_numeric = sorted(
+        column for column in frame.columns if column.startswith(IEEE_CIS_NUMERIC_PREFIX)
+    )
+    source_categorical = sorted(
+        column
+        for column in frame.columns
+        if column.startswith(IEEE_CIS_CATEGORICAL_PREFIX)
+    )
+    return FeatureColumns(
+        numeric=(*DEFAULT_FEATURES.numeric, *source_numeric),
+        categorical=(*DEFAULT_FEATURES.categorical, *source_categorical),
+    )
+
+
 def add_point_in_time_features(frame: pd.DataFrame) -> pd.DataFrame:
     result = frame.copy()
     result["event_time"] = pd.to_datetime(result["event_time"], utc=True)
@@ -81,18 +105,28 @@ def build_baseline_pipeline(
             f"choose one of {list(SUPPORTED_MODEL_CANDIDATES)}"
         )
     numeric_steps: list[tuple[str, object]] = [
-        ("imputer", SimpleImputer(strategy="median", add_indicator=True))
+        ("imputer", SimpleImputer(strategy="median", add_indicator=False))
     ]
     if candidate_name == "logistic_regression":
         numeric_steps.append(("scaler", StandardScaler()))
     numeric_pipeline = Pipeline(numeric_steps)
+    if candidate_name == "logistic_regression":
+        categorical_encoder = OneHotEncoder(
+            handle_unknown="ignore",
+            sparse_output=True,
+            min_frequency=50,
+            max_categories=64,
+        )
+    else:
+        categorical_encoder = OrdinalEncoder(
+            handle_unknown="use_encoded_value",
+            unknown_value=-1,
+            encoded_missing_value=-1,
+        )
     categorical_pipeline = Pipeline(
         [
             ("imputer", SimpleImputer(strategy="most_frequent")),
-            (
-                "one_hot",
-                OneHotEncoder(handle_unknown="ignore", sparse_output=False, min_frequency=2),
-            ),
+            ("encoder", categorical_encoder),
         ]
     )
     preprocessing = ColumnTransformer(
@@ -136,9 +170,10 @@ class CalibratedFraudModel:
 
     estimator: Pipeline
     calibrator: LogisticRegression
+    features: FeatureColumns = DEFAULT_FEATURES
 
     def predict_proba(self, frame: pd.DataFrame) -> np.ndarray:
-        raw = self.estimator.predict_proba(frame)[:, 1].reshape(-1, 1)
+        raw = self.estimator.predict_proba(frame[self.features.all])[:, 1].reshape(-1, 1)
         calibrated = self.calibrator.predict_proba(raw)[:, 1]
         return np.column_stack([1.0 - calibrated, calibrated])
 
@@ -155,7 +190,11 @@ def fit_platt_calibrator(
     raw = estimator.predict_proba(calibration_frame[features.all])[:, 1].reshape(-1, 1)
     calibrator = LogisticRegression(random_state=2026)
     calibrator.fit(raw, labels)
-    return CalibratedFraudModel(estimator=estimator, calibrator=calibrator)
+    return CalibratedFraudModel(
+        estimator=estimator,
+        calibrator=calibrator,
+        features=features,
+    )
 
 
 def predict_fraud_probability(

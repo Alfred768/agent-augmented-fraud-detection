@@ -31,16 +31,20 @@ from fraud_detection.evaluation.metrics import (
 )
 from fraud_detection.features.temporal import build_temporal_features, chronological_split
 from fraud_detection.models.traditional import (
-    DEFAULT_FEATURES,
     SUPPORTED_MODEL_CANDIDATES,
+    FeatureColumns,
     add_point_in_time_features,
     build_baseline_pipeline,
     fit_platt_calibrator,
     predict_fraud_probability,
+    resolve_feature_columns,
 )
 from fraud_detection.prompts.render import render_review_prompts
 from fraud_detection.prompts.variants import cohort_sha256, load_prompt_variants
-from fraud_detection.routing.policy import select_router_policy
+from fraud_detection.routing.policy import (
+    quantile_threshold_candidates,
+    select_router_policy,
+)
 from fraud_detection.serving.prompt import FraudPromptBuilder, PromptComponents
 from fraud_detection.upstream.bundle import (
     freeze_upstream_bundle,
@@ -134,7 +138,11 @@ def _split_manifest(split: Any) -> dict[str, Any]:
     return manifest
 
 
-def _make_model(model_config: dict[str, Any], candidate_name: str):
+def _make_model(
+    model_config: dict[str, Any],
+    candidate_name: str,
+    feature_columns: FeatureColumns,
+):
     return build_baseline_pipeline(
         candidate_name=candidate_name,
         random_state=int(model_config["random_state"]),
@@ -149,6 +157,7 @@ def _make_model(model_config: dict[str, Any], candidate_name: str):
         random_forest_min_samples_leaf=int(
             model_config.get("random_forest_min_samples_leaf", 20)
         ),
+        features=feature_columns,
     )
 
 
@@ -156,6 +165,7 @@ def _fit_temporally_calibrated_model(
     frame: pd.DataFrame,
     model_config: dict[str, Any],
     candidate_name: str,
+    feature_columns: FeatureColumns,
 ):
     ordered = frame.sort_values(["event_time", "transaction_id"]).reset_index(drop=True)
     fraction = float(model_config.get("calibration_fraction", 0.15))
@@ -164,15 +174,20 @@ def _fit_temporally_calibrated_model(
     calibration_frame = ordered.iloc[cut:]
     if fit_frame["is_fraud"].nunique() != 2:
         raise ValueError("Model-fit window must contain both classes")
-    model = _make_model(model_config, candidate_name)
-    model.fit(fit_frame[DEFAULT_FEATURES.all], fit_frame["is_fraud"])
-    return fit_platt_calibrator(model, calibration_frame)
+    model = _make_model(model_config, candidate_name, feature_columns)
+    model.fit(fit_frame[feature_columns.all], fit_frame["is_fraud"])
+    return fit_platt_calibrator(
+        model,
+        calibration_frame,
+        features=feature_columns,
+    )
 
 
 def _expanding_oof_scores(
     train: pd.DataFrame,
     model_config: dict[str, Any],
     candidate_name: str,
+    feature_columns: FeatureColumns,
     n_chunks: int = 4,
 ) -> pd.DataFrame:
     """Score later training chunks using models fitted only on earlier matured rows."""
@@ -190,7 +205,10 @@ def _expanding_oof_scores(
             continue
         try:
             fold_model = _fit_temporally_calibrated_model(
-                fit_frame, model_config, candidate_name
+                fit_frame,
+                model_config,
+                candidate_name,
+                feature_columns,
             )
         except ValueError:
             # Early folds can be too small for a separate calibration window. Skip them rather
@@ -198,7 +216,7 @@ def _expanding_oof_scores(
             continue
         prediction_chunk = prediction_chunk.copy()
         prediction_chunk["upstream_score"] = predict_fraud_probability(
-            fold_model, prediction_chunk[DEFAULT_FEATURES.all]
+            fold_model, prediction_chunk
         )
         prediction_chunk["split"] = "train_oof"
         scored.append(prediction_chunk)
@@ -235,6 +253,10 @@ def _routing_diagnostics(frame: pd.DataFrame) -> dict[str, Any]:
     blocked = actions.eq("block")
     allowed = actions.eq("allow")
     legitimate_rows = int(legitimate.sum())
+    fraud_rows = int(fraud.sum())
+    reviewed_rows = int(reviewed.sum())
+    fraud_review_rows = int((reviewed & fraud).sum())
+    fraud_block_rows = int((blocked & fraud).sum())
     return {
         "rows": len(frame),
         "route_counts": actions.value_counts().to_dict(),
@@ -246,7 +268,18 @@ def _routing_diagnostics(frame: pd.DataFrame) -> dict[str, Any]:
             if legitimate_rows
             else float("nan")
         ),
-        "fraud_review_rows": int((reviewed & fraud).sum()),
+        "fraud_review_rows": fraud_review_rows,
+        "fraud_block_rows": fraud_block_rows,
+        "fraud_count_coverage": (
+            float((fraud_review_rows + fraud_block_rows) / fraud_rows)
+            if fraud_rows
+            else float("nan")
+        ),
+        "review_fraud_prevalence": (
+            float(fraud_review_rows / reviewed_rows)
+            if reviewed_rows
+            else float("nan")
+        ),
         "legitimate_block_rows": int((blocked & legitimate).sum()),
         "fraud_allowed_rows": int((allowed & fraud).sum()),
     }
@@ -263,6 +296,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     )
     features = add_point_in_time_features(features)
     split = chronological_split(features, **config["split"])
+    feature_columns = resolve_feature_columns(features)
 
     validation_start = split.validation["event_time"].min()
     train = split.train
@@ -280,19 +314,19 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     if unknown_candidates:
         raise ValueError(f"Unsupported model candidates: {sorted(unknown_candidates)}")
     selection_metric = str(model_config.get("selection_metric", "average_precision"))
+    router_config = config["router"]
     validation_labels = split.validation["is_fraud"].to_numpy()
     validation_amounts = split.validation["amount"].to_numpy()
     candidate_scores: dict[str, np.ndarray] = {}
     candidate_thresholds: dict[str, float] = {}
     candidate_metrics: dict[str, dict[str, Any]] = {}
-    best_candidate: tuple[tuple[float, float, float], str, Any] | None = None
+    candidate_routing: dict[str, dict[str, Any]] = {}
+    best_candidate: tuple[tuple[float, float, float, float], str, Any, Any] | None = None
     for candidate_name in candidate_names:
         candidate_model = _fit_temporally_calibrated_model(
-            train, model_config, candidate_name
+            train, model_config, candidate_name, feature_columns
         )
-        scores = predict_fraud_probability(
-            candidate_model, split.validation[DEFAULT_FEATURES.all]
-        )
+        scores = predict_fraud_probability(candidate_model, split.validation)
         candidate_threshold = _select_threshold(
             model_config, validation_labels, scores, validation_amounts
         )
@@ -303,22 +337,86 @@ def command_train_baseline(args: argparse.Namespace) -> None:
         )
         if selection_metric not in candidate_metrics[candidate_name]:
             raise ValueError(f"Unknown model selection metric: {selection_metric}")
+        validation_candidate = split.validation.copy()
+        validation_candidate["upstream_score"] = scores
+        block_candidates = quantile_threshold_candidates(
+            scores,
+            [float(value) for value in router_config["block_score_quantiles"]],
+        )
+        review_candidates = quantile_threshold_candidates(
+            scores,
+            [float(value) for value in router_config["review_score_quantiles"]],
+        )
+        try:
+            candidate_router = select_router_policy(
+                validation_candidate,
+                block_threshold_candidates=block_candidates,
+                review_lower_candidates=review_candidates,
+                max_review_rate=float(router_config["max_review_rate"]),
+                max_legitimate_value_block_rate=float(
+                    router_config["max_legitimate_value_block_rate"]
+                ),
+                minimum_fraud_count_coverage=float(
+                    router_config["minimum_fraud_count_coverage"]
+                ),
+                minimum_block_precision=float(
+                    router_config["minimum_block_precision"]
+                ),
+                burst_count_1h=int(router_config["burst_count_1h"]),
+                high_amount=float(router_config["high_amount"]),
+            )
+        except ValueError as exc:
+            candidate_routing[candidate_name] = {
+                "feasible": False,
+                "reason": str(exc),
+                "block_threshold_candidates": block_candidates,
+                "review_lower_candidates": review_candidates,
+            }
+            continue
+        candidate_routing[candidate_name] = {
+            "feasible": True,
+            "policy": asdict(candidate_router.policy),
+            "review_rate": candidate_router.review_rate,
+            "upstream_block_rate": candidate_router.upstream_block_rate,
+            "fraud_value_coverage": (
+                candidate_router.fraud_value_covered_by_block_or_review
+            ),
+            "fraud_count_coverage": (
+                candidate_router.fraud_count_covered_by_block_or_review
+            ),
+            "legitimate_value_block_rate": (
+                candidate_router.legitimate_value_block_rate
+            ),
+            "block_precision": candidate_router.block_precision,
+            "block_threshold_candidates": block_candidates,
+            "review_lower_candidates": review_candidates,
+        }
         objective = (
+            candidate_router.fraud_value_covered_by_block_or_review,
+            candidate_router.fraud_count_covered_by_block_or_review,
             float(candidate_metrics[candidate_name][selection_metric]),
-            float(candidate_metrics[candidate_name]["dollar_weighted_recall"]),
             -float(candidate_metrics[candidate_name]["brier_score"]),
         )
         if best_candidate is None or objective > best_candidate[0]:
-            best_candidate = (objective, candidate_name, candidate_model)
-    assert best_candidate is not None
-    _, selected_model, model = best_candidate
+            best_candidate = (
+                objective,
+                candidate_name,
+                candidate_model,
+                candidate_router,
+            )
+    if best_candidate is None:
+        raise RuntimeError(
+            "No model/router pair satisfies the declared validation gates: "
+            + json.dumps(candidate_routing, indent=2)
+        )
+    _, selected_model, model, selection = best_candidate
     validation_scores = candidate_scores[selected_model]
     threshold = candidate_thresholds[selected_model]
     validation_metrics = candidate_metrics[selected_model]
     oof_predictions = _expanding_oof_scores(
-        split.train, model_config, selected_model
+        split.train, model_config, selected_model, feature_columns
     )
-    test_scores = predict_fraud_probability(model, split.test[DEFAULT_FEATURES.all])
+    test_scores = predict_fraud_probability(model, split.test)
 
     validation_predictions = split.validation.copy()
     validation_predictions["upstream_score"] = validation_scores
@@ -326,22 +424,6 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     predictions = split.test.copy()
     predictions["upstream_score"] = test_scores
     predictions["split"] = "test"
-    router_config = config["router"]
-    selection = select_router_policy(
-        validation_predictions,
-        block_threshold_candidates=[
-            float(value) for value in router_config["block_threshold_candidates"]
-        ],
-        review_lower_candidates=[
-            float(value) for value in router_config["review_lower_candidates"]
-        ],
-        max_review_rate=float(router_config["max_review_rate"]),
-        max_legitimate_value_block_rate=float(
-            router_config["max_legitimate_value_block_rate"]
-        ),
-        burst_count_1h=int(router_config["burst_count_1h"]),
-        high_amount=float(router_config["high_amount"]),
-    )
     router = selection.policy
     review_predictions = pd.concat(
         [oof_predictions, validation_predictions, predictions], ignore_index=True
@@ -389,7 +471,17 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             "fraud_value_covered_by_block_or_review": (
                 selection.fraud_value_covered_by_block_or_review
             ),
+            "fraud_count_covered_by_block_or_review": (
+                selection.fraud_count_covered_by_block_or_review
+            ),
             "legitimate_value_block_rate": selection.legitimate_value_block_rate,
+            "block_precision": selection.block_precision,
+            "block_threshold_candidates": candidate_routing[selected_model][
+                "block_threshold_candidates"
+            ],
+            "review_lower_candidates": candidate_routing[selected_model][
+                "review_lower_candidates"
+            ],
         },
     }
     (artifacts / "router_policy.json").write_text(
@@ -399,6 +491,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
         "selected_model": selected_model,
         "selection_metric": selection_metric,
         "candidate_validation": candidate_metrics,
+        "candidate_routing": candidate_routing,
         "validation": validation_metrics,
         "operating_threshold": threshold,
         "validation_routing": _routing_diagnostics(validation_routed),
@@ -415,7 +508,12 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     )
     artifact_manifest = {
         "model_sha256": _sha256(model_path),
-        "feature_columns": DEFAULT_FEATURES.all,
+        "feature_columns": feature_columns.all,
+        "feature_counts": {
+            "numeric": len(feature_columns.numeric),
+            "categorical": len(feature_columns.categorical),
+            "total": len(feature_columns.all),
+        },
         "model_candidates": candidate_names,
         "selected_model": selected_model,
         "selection_metric": selection_metric,

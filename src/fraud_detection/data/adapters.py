@@ -20,6 +20,9 @@ CANONICAL_COLUMNS = (
     "currency",
 )
 
+IEEE_CIS_NUMERIC_PREFIX = "ieee_num_"
+IEEE_CIS_CATEGORICAL_PREFIX = "ieee_cat_"
+
 FRAUD_HANDBOOK_COLUMN_MAP = {
     "TRANSACTION_ID": "transaction_id",
     "TX_DATETIME": "event_time",
@@ -113,6 +116,8 @@ def canonicalize_ieee_cis(
     terminal_proxy_columns: tuple[str, ...] = (
         "ProductCD", "addr2", "P_emaildomain", "R_emaildomain"
     ),
+    numeric_feature_columns: tuple[str, ...] = (),
+    categorical_feature_columns: tuple[str, ...] = (),
 ) -> pd.DataFrame:
     """Map labeled IEEE-CIS/Vesta transactions to the canonical event contract.
 
@@ -126,6 +131,7 @@ def canonicalize_ieee_cis(
         "TransactionID", "isFraud", "TransactionDT", "TransactionAmt",
         "ProductCD", "card4", "card6", "addr2", "DeviceType",
         *customer_proxy_columns, *terminal_proxy_columns,
+        *numeric_feature_columns, *categorical_feature_columns,
     }
     missing = required - set(source.columns)
     if missing:
@@ -160,7 +166,32 @@ def canonicalize_ieee_cis(
     result["label_available_time"] = result["event_time"] + pd.to_timedelta(
         label_delay_days, unit="D"
     )
-    return validate_canonical(result[list(CANONICAL_COLUMNS)])
+    for column in numeric_feature_columns:
+        output_name = ieee_cis_feature_name(column, kind="numeric")
+        result[output_name] = pd.to_numeric(source[column], errors="coerce").astype(
+            "float32"
+        )
+    for column in categorical_feature_columns:
+        output_name = ieee_cis_feature_name(column, kind="categorical")
+        result[output_name] = source[column].astype("string").fillna("missing")
+    extra_columns = [
+        ieee_cis_feature_name(column, kind="numeric")
+        for column in numeric_feature_columns
+    ] + [
+        ieee_cis_feature_name(column, kind="categorical")
+        for column in categorical_feature_columns
+    ]
+    return validate_canonical(result[[*CANONICAL_COLUMNS, *extra_columns]])
+
+
+def ieee_cis_feature_name(column: str, *, kind: str) -> str:
+    """Return a stable, collision-resistant canonical name for a source feature."""
+    normalized = "".join(character.lower() if character.isalnum() else "_" for character in column)
+    if kind == "numeric":
+        return f"{IEEE_CIS_NUMERIC_PREFIX}{normalized}"
+    if kind == "categorical":
+        return f"{IEEE_CIS_CATEGORICAL_PREFIX}{normalized}"
+    raise ValueError("kind must be 'numeric' or 'categorical'")
 
 
 def validate_canonical(frame: pd.DataFrame) -> pd.DataFrame:

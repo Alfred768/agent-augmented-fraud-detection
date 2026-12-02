@@ -69,6 +69,38 @@ canonicalization:
     - TransactionID
     - DeviceType
     - DeviceInfo
+  decision_time_features:
+    rationale: >-
+      Preserve transaction-table fields that are present on the labeled event row.
+      Identity-table id_* and DeviceInfo fields remain excluded from model training
+      because their availability at the real authorization decision is undocumented.
+    numeric_explicit:
+      - card1
+      - card2
+      - card3
+      - card5
+      - addr1
+      - addr2
+      - dist1
+      - dist2
+    numeric_ranges:
+      C: [1, 14]
+      D: [1, 15]
+      V: [1, 339]
+    categorical_explicit:
+      - card4
+      - card6
+      - P_emaildomain
+      - R_emaildomain
+      - M1
+      - M2
+      - M3
+      - M4
+      - M5
+      - M6
+      - M7
+      - M8
+      - M9
 
 paths_relative_to_drive_root:
   raw_directory: data/raw/ieee-cis

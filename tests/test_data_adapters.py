@@ -10,6 +10,7 @@ from fraud_detection.data.adapters import (
     canonicalize_fraud_handbook,
     canonicalize_ieee_cis,
     canonicalize_paysim,
+    ieee_cis_feature_name,
 )
 from fraud_detection.data.integrity import git_blob_sha1, verify_git_blob
 
@@ -103,6 +104,9 @@ def test_ieee_cis_dataset_contract_records_real_but_anonymized_source() -> None:
     assert source["unlabeled_files"]["test_identity.csv"]["sha256"] == (
         "3e5978cb13ca5e72f52babc4349ae0125e14b87ca8bfabe952ab67bb4ff1e10b"
     )
+    feature_contract = config["canonicalization"]["decision_time_features"]
+    assert feature_contract["numeric_ranges"]["V"] == [1, 339]
+    assert "DeviceInfo" not in feature_contract["categorical_explicit"]
 
 
 def test_ieee_cis_adapter_builds_hashed_proxies_and_relative_timeline() -> None:
@@ -124,17 +128,26 @@ def test_ieee_cis_adapter_builds_hashed_proxies_and_relative_timeline() -> None:
             "P_emaildomain": ["example.com", None],
             "R_emaildomain": [None, "receiver.test"],
             "DeviceType": ["desktop", None],
+            "C1": [1.0, None],
+            "M1": ["T", "F"],
         }
     )
     result = canonicalize_ieee_cis(
         source,
         timeline_origin="2018-01-01T00:00:00Z",
         label_delay_days=30,
+        numeric_feature_columns=("C1",),
+        categorical_feature_columns=("M1",),
     )
-    assert tuple(result.columns) == CANONICAL_COLUMNS
+    assert tuple(result.columns[: len(CANONICAL_COLUMNS)]) == CANONICAL_COLUMNS
     assert result["customer_id"].str.startswith("card_").all()
     assert result["terminal_id"].str.startswith("destination_").all()
     assert result["event_time"].min() == pd.Timestamp("2018-01-02T00:00:00Z")
     assert result["currency"].eq("UNDISCLOSED").all()
     assert result["is_fraud"].tolist() == [0, 1]
+    assert result["ieee_num_c1"].dtype == "float32"
+    assert result["ieee_cat_m1"].tolist() == ["T", "F"]
+    assert ieee_cis_feature_name("P_emaildomain", kind="categorical") == (
+        "ieee_cat_p_emaildomain"
+    )
 

@@ -65,7 +65,15 @@ def build_temporal_features(
     max_customer_window = max(customer_windows_hours)
     max_terminal_window = max(terminal_windows_hours)
 
-    for row in frame.itertuples(index=False):
+    event_columns = [
+        "transaction_id",
+        "event_time",
+        "customer_id",
+        "terminal_id",
+        "amount",
+        "country",
+    ]
+    for row in frame[event_columns].itertuples(index=False):
         now = row.event_time
         customer_history = customer_events[row.customer_id]
         terminal_history = terminal_events[row.terminal_id]
