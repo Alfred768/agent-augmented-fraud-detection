@@ -141,13 +141,15 @@ def _split_manifest(split: Any) -> dict[str, Any]:
     manifest: dict[str, Any] = {}
     for name in ["train", "first_embargo", "validation", "second_embargo", "test"]:
         frame = getattr(split, name)
-        manifest[name] = {
+        summary = {
             "rows": len(frame),
             "start": frame["event_time"].min(),
             "end": frame["event_time"].max(),
-            "fraud_count": int(frame["is_fraud"].sum()),
-            "fraud_prevalence": float(frame["is_fraud"].mean()),
         }
+        if name != "test":
+            summary["fraud_count"] = int(frame["is_fraud"].sum())
+            summary["fraud_prevalence"] = float(frame["is_fraud"].mean())
+        manifest[name] = summary
     return manifest
 
 
@@ -452,6 +454,10 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             "fraud_count_coverage": (
                 candidate_router.fraud_count_covered_by_block_or_review
             ),
+            "fraud_allowed_rows": int((
+                candidate_router.policy.apply(validation_candidate).eq("allow")
+                & validation_candidate["is_fraud"].eq(1)
+            ).sum()),
             "legitimate_value_block_rate": (
                 candidate_router.legitimate_value_block_rate
             ),
@@ -460,8 +466,8 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             "review_lower_candidates": review_candidates,
         }
         objective = (
-            candidate_router.fraud_value_covered_by_block_or_review,
             candidate_router.fraud_count_covered_by_block_or_review,
+            candidate_router.fraud_value_covered_by_block_or_review,
             float(candidate_metrics[candidate_name][selection_metric]),
             -float(candidate_metrics[candidate_name]["brier_score"]),
         )
@@ -531,10 +537,11 @@ def command_train_baseline(args: argparse.Namespace) -> None:
         "split",
         *PREDICTION_CONTEXT_COLUMNS[5:],
     ]
-    predictions[prediction_columns].to_parquet(
+    public_prediction_columns = [column for column in prediction_columns if column != "is_fraud"]
+    predictions[public_prediction_columns].to_parquet(
         artifacts / "test_predictions.parquet", index=False
     )
-    review_predictions[prediction_columns].to_parquet(
+    review_predictions[public_prediction_columns].to_parquet(
         artifacts / "review_predictions.parquet", index=False
     )
     (artifacts / "split_manifest.json").write_text(

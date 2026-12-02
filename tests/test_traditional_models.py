@@ -2,7 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from fraud_detection.cli import _expanding_oof_scores
+from fraud_detection.cli import _expanding_oof_scores, _split_manifest
+from fraud_detection.features.temporal import chronological_split
 from fraud_detection.models.traditional import (
     DEFAULT_FEATURES,
     SUPPORTED_MODEL_CANDIDATES,
@@ -40,6 +41,31 @@ def test_model_candidates_fit_and_score(candidate_name: str) -> None:
 def test_unknown_model_candidate_is_rejected() -> None:
     with pytest.raises(ValueError, match="Unsupported model candidate"):
         build_baseline_pipeline(candidate_name="unknown")
+
+
+def test_native_hgb_keeps_missing_values_for_training() -> None:
+    features, labels = _training_frame(rows=80)
+    features.loc[labels == 1, "amount"] = np.nan
+    model = build_baseline_pipeline(
+        candidate_name="hist_gradient_boosting_native", max_iter=20
+    )
+    assert model.named_steps["classifier"].early_stopping is False
+    model.fit(features, labels)
+    transformed = model.named_steps["preprocess"].transform(features)
+    assert np.isnan(transformed[:, 0]).sum() == int(labels.sum())
+    assert np.isfinite(model.predict_proba(features)[:, 1]).all()
+
+
+def test_split_manifest_does_not_publish_test_labels() -> None:
+    frame = pd.DataFrame({
+        "transaction_id": [str(index) for index in range(20)],
+        "event_time": pd.date_range("2025-01-01", periods=20, tz="UTC"),
+        "is_fraud": [index % 2 for index in range(20)],
+    })
+    manifest = _split_manifest(chronological_split(frame))
+    assert "fraud_count" in manifest["validation"]
+    assert "fraud_count" not in manifest["test"]
+    assert "fraud_prevalence" not in manifest["test"]
 
 
 def test_expanding_oof_keeps_dataframe_chunks() -> None:
@@ -91,3 +117,13 @@ def test_feature_resolver_screens_numeric_features_using_training_labels() -> No
     )
     assert "ieee_num_signal" in resolved.numeric
     assert "ieee_num_noise_a" not in resolved.numeric
+
+
+def test_feature_screening_can_select_missingness_signal() -> None:
+    features, labels = _training_frame(rows=100)
+    features["ieee_num_missing_signal"] = np.where(labels == 1, np.nan, 1.0)
+    features["ieee_num_noise"] = np.arange(100, dtype=float) % 3
+    resolved = resolve_feature_columns(
+        features, labels=pd.Series(labels), max_source_numeric_features=1
+    )
+    assert "ieee_num_missing_signal" in resolved.numeric

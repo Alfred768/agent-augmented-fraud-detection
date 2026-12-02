@@ -29,7 +29,6 @@ contract:
     - event_time
     - customer_id
     - amount
-    - is_fraud
     - upstream_score
     - route_action
     - split

@@ -42,7 +42,9 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path]:
     predictions["split"] = ["train_oof", "validation", "test"]
     artifact_dir = workspace / "artifacts/traditional/public"
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    predictions.to_parquet(artifact_dir / "review_predictions.parquet", index=False)
+    predictions.drop(columns=["is_fraud"]).to_parquet(
+        artifact_dir / "review_predictions.parquet", index=False
+    )
     for name in [
         "split_manifest.json",
         "router_policy.json",
@@ -89,6 +91,18 @@ def test_verify_rejects_bundle_mutation(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="hash mismatch"):
         verify_upstream_bundle(bundle)
+
+
+def test_freeze_rejects_labels_in_public_predictions(tmp_path: Path) -> None:
+    workspace, config = _workspace(tmp_path)
+    prediction_path = workspace / "artifacts/traditional/public/review_predictions.parquet"
+    predictions = pd.read_parquet(prediction_path)
+    predictions["is_fraud"] = [0, 1, 0]
+    predictions.to_parquet(prediction_path, index=False)
+    with pytest.raises(ValueError, match="must not contain outcome labels"):
+        freeze_upstream_bundle(
+            config_path=config, workspace_root=workspace, output_dir=tmp_path / "bundle"
+        )
 
 
 def test_install_refuses_to_replace_different_artifact(tmp_path: Path) -> None:

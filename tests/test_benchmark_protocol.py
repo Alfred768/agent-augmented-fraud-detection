@@ -60,7 +60,7 @@ def _freeze_fixture(tmp_path: Path) -> Path:
     ]
     predictions["split"] = ["validation"] * 4 + ["test"] * 4
     predictions_path = tmp_path / "review_predictions.parquet"
-    predictions.to_parquet(predictions_path, index=False)
+    predictions.drop(columns=["is_fraud"]).to_parquet(predictions_path, index=False)
 
     split_manifest = tmp_path / "split_manifest.json"
     router_policy = tmp_path / "router_policy.json"

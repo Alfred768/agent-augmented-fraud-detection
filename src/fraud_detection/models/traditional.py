@@ -56,6 +56,7 @@ DEFAULT_FEATURES = FeatureColumns(
 SUPPORTED_MODEL_CANDIDATES = (
     "logistic_regression",
     "hist_gradient_boosting",
+    "hist_gradient_boosting_native",
     "random_forest",
 )
 
@@ -112,18 +113,25 @@ def _screen_numeric_features(
     for column in candidates:
         values = frame[column].to_numpy(dtype=np.float32, na_value=np.nan, copy=False)
         finite = np.isfinite(values)
+        missing_score = float("-inf")
+        if finite.any() and (~finite).any():
+            coverage = float(finite.mean())
+            missing_score = abs(float(finite[fraud].mean() - finite[legitimate].mean())) / (
+                np.sqrt(coverage * (1.0 - coverage)) + 1e-6
+            )
         if finite.sum() < 2:
-            score = float("-inf")
+            value_score = float("-inf")
         else:
             fraud_values = values[fraud & finite]
             legitimate_values = values[legitimate & finite]
             if not len(fraud_values) or not len(legitimate_values):
-                score = float("-inf")
+                value_score = float("-inf")
             else:
                 scale = float(np.nanstd(values[finite]))
                 effect = abs(float(fraud_values.mean() - legitimate_values.mean()))
                 coverage = float(finite.mean())
-                score = effect / (scale + 1e-6) * np.sqrt(coverage)
+                value_score = effect / (scale + 1e-6) * np.sqrt(coverage)
+        score = max(value_score, missing_score)
         ranked.append((score, column))
     ranked.sort(key=lambda item: (-item[0], item[1]))
     return [column for _, column in ranked[:maximum]]
@@ -155,12 +163,15 @@ def build_baseline_pipeline(
             f"Unsupported model candidate {candidate_name!r}; "
             f"choose one of {list(SUPPORTED_MODEL_CANDIDATES)}"
         )
-    numeric_steps: list[tuple[str, object]] = [
-        ("imputer", SimpleImputer(strategy="median", add_indicator=False))
-    ]
+    # HGB can learn from missingness directly. Keep the old imputed variant as a
+    # control so chronological validation, not an assumption, decides whether it helps.
+    numeric_steps: list[tuple[str, object]] = (
+        [] if candidate_name == "hist_gradient_boosting_native"
+        else [("imputer", SimpleImputer(strategy="median", add_indicator=False))]
+    )
     if candidate_name == "logistic_regression":
         numeric_steps.append(("scaler", StandardScaler()))
-    numeric_pipeline = Pipeline(numeric_steps)
+    numeric_pipeline = Pipeline(numeric_steps) if numeric_steps else "passthrough"
     if candidate_name == "logistic_regression":
         categorical_encoder = OneHotEncoder(
             handle_unknown="ignore",
@@ -212,6 +223,9 @@ def build_baseline_pipeline(
             max_leaf_nodes=max_leaf_nodes,
             l2_regularization=l2_regularization,
             class_weight="balanced",
+            # The automatic internal holdout is random for large datasets. The
+            # outer workflow already owns chronological validation/calibration.
+            early_stopping=False,
             random_state=random_state,
         )
     return Pipeline([("preprocess", preprocessing), ("classifier", classifier)])

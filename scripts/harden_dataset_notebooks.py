@@ -478,14 +478,15 @@ def harden_downstream(root: Path) -> None:
     notebook.cells[0].source = """# OPTIONAL 02 — Compare and freeze enriched traditional fraud models
 
 **Outcome:** consume OPTIONAL 01's verified real-world canonical dataset, compare
-three CPU-compatible time-aware models over the expanded IEEE-CIS transaction
+four CPU-compatible time-aware model candidates over the expanded IEEE-CIS transaction
 feature contract, jointly select the best model/router on chronological validation,
 inspect its error/routing profile, and freeze the private Agent hand-off bundle."""
     notebook.cells[1].source = """## Input and expected result
 
 Input is the regenerated private IEEE-CIS canonical Parquet in Drive. This Notebook does not
 download data and is independently runnable. It compares logistic regression,
-histogram gradient boosting, and random forest on the chronological validation
+histogram gradient boosting with median imputation or native missing values,
+and random forest on the chronological validation
 window. Router thresholds are derived from observed validation-score quantiles,
 not hard-coded probability values. It produces the selected model, diagnostics, predictions,
 split metadata, router policy, metrics, and `ieee-cis-upstream-v1`.
@@ -496,7 +497,12 @@ after the Agent prompt, checkpoints, parser, and policy are frozen, then compare
 test results from being used to tune the reviewer.
 
 Historical anonymized benchmark performance is research evidence, not a production
-service-level claim."""
+service-level claim. Kaggle's published first-place write-up used stronger boosted-tree
+ensembles, engineered client histories, and multiple validation windows. This controlled
+CPU experiment first tests whether preserving native IEEE missingness improves the
+number of fraud transactions reached within the same 20% review-capacity constraint;
+it does not treat Kaggle leaderboard AUC as directly comparable to this time split.
+See https://www.kaggle.com/solution-write-up-documentation ."""
     setup = _cell(notebook, "7243e13b").source
     setup = setup.replace("data/canonical/fraud-handbook-v1.parquet", "data/canonical/ieee-cis-vesta-v1.parquet")
     setup = setup.replace("data/canonical/fraud-handbook-v1.manifest.json", "data/canonical/ieee-cis-vesta-v1.manifest.json")
@@ -561,7 +567,7 @@ del tx_audit
 gc.collect()'''
     _cell(notebook, "8c8cb786").source = """## 3. Compare models and freeze the upstream winner
 
-All three candidates use the same point-in-time features, matured labels,
+All four candidates use the same point-in-time features, matured labels,
 chronological calibration window, validation cohort, and operating constraints.
 To stay inside a standard Colab CPU runtime, source-native numeric fields are
 ranked using matured training rows only and capped at 256; base temporal and all
@@ -570,7 +576,7 @@ this screening step.
 Selection first requires a feasible Router: review rate ≤ 20%, transaction-level
 fraud coverage ≥ 60%, block precision ≥ 80% when auto-blocking is used, and
 legitimate blocked value ≤ 1%.
-Feasible pairs are ranked by fraud-value coverage, fraud-count coverage, PR-AUC,
+Feasible pairs are ranked by fraud-count coverage, fraud-value coverage, PR-AUC,
 then calibration loss. These are project research gates, not production SLAs.
 
 The test rows receive scores for the later frozen benchmark, but this Notebook
@@ -608,6 +614,7 @@ if training_returncode != 0:
     )
 metrics = json.loads((BASELINE / 'metrics.json').read_text())
 manifest = json.loads((BASELINE / 'split_manifest.json').read_text())
+assert 'fraud_count' not in manifest['test'] and 'fraud_prevalence' not in manifest['test']
 candidate_table = pd.DataFrame(metrics['candidate_validation']).T
 candidate_columns = [
     'average_precision', 'roc_auc', 'precision', 'recall', 'f1', 'accuracy',
@@ -615,7 +622,7 @@ candidate_columns = [
 ]
 print('Selected model:', metrics['selected_model'])
 print('Model discrimination metric:', metrics['selection_metric'])
-print('Joint selection: routed fraud value → routed fraud count → PR-AUC → calibration')
+print('Joint selection: routed fraud count → routed fraud value → PR-AUC → calibration')
 display(candidate_table[candidate_columns].sort_values(
     metrics['selection_metric'], ascending=False
 ))
@@ -627,15 +634,27 @@ for name, values in metrics['candidate_routing'].items():
         'review_rate': values.get('review_rate'),
         'fraud_value_coverage': values.get('fraud_value_coverage'),
         'fraud_count_coverage': values.get('fraud_count_coverage'),
+        'fraud_allowed_rows': values.get('fraud_allowed_rows'),
         'block_precision': values.get('block_precision'),
         'legitimate_value_block_rate': values.get('legitimate_value_block_rate'),
         'reason': values.get('reason'),
     })
 candidate_routing_table = pd.DataFrame(routing_rows).set_index('model')
 display(candidate_routing_table)
-display(pd.DataFrame(manifest).T)'''
+display(pd.DataFrame({name: values for name, values in manifest.items() if isinstance(values, dict)}).T.fillna('SEALED'))
+print('Matured training rows:', manifest['matured_training_rows'])'''
     _cell(notebook, "f708f561").source = '''routed = pd.read_parquet(BASELINE / 'review_predictions.parquet')
+assert 'is_fraud' not in routed.columns
 validation_routed = routed.loc[routed['split'].eq('validation')].copy()
+validation_labels = pd.read_parquet(
+    RAW,
+    columns=['transaction_id', 'is_fraud'],
+    filters=[
+        ('event_time', '>=', pd.Timestamp(manifest['validation']['start'])),
+        ('event_time', '<=', pd.Timestamp(manifest['validation']['end'])),
+    ],
+)
+validation_routed = validation_routed.merge(validation_labels, on='transaction_id', validate='one_to_one')
 assert len(validation_routed) == manifest['validation']['rows']
 display(pd.crosstab(validation_routed['route_action'], validation_routed['is_fraud'],
                     rownames=['route'], colnames=['is_fraud'], margins=True))
@@ -647,6 +666,23 @@ route_summary = validation_routed.groupby('route_action').agg(
 ).reindex(['allow', 'review', 'block'])
 display(route_summary)
 display(pd.Series(metrics['validation_routing'], name='validation routing'))
+print('Fraud allowed without Agent review:', metrics['validation_routing']['fraud_allowed_rows'])
+validation_midpoint = pd.to_datetime(validation_routed['event_time'], utc=True).median()
+validation_routed['period'] = np.where(
+    pd.to_datetime(validation_routed['event_time'], utc=True) <= validation_midpoint,
+    'earlier_validation', 'later_validation',
+)
+period_rows = []
+for period, group in validation_routed.groupby('period', sort=True):
+    fraud = group['is_fraud'].eq(1)
+    allowed = group['route_action'].eq('allow')
+    period_rows.append({
+        'period': period, 'rows': len(group), 'fraud_rows': int(fraud.sum()),
+        'fraud_allowed_rows': int((fraud & allowed).sum()),
+        'fraud_count_coverage': float(1 - (fraud & allowed).sum() / fraud.sum()),
+        'review_rate': float(group['route_action'].eq('review').mean()),
+    })
+display(pd.DataFrame(period_rows).set_index('period'))
 print(
     'Legitimate validation rows sent to Agent review:',
     metrics['validation_routing']['legitimate_review_rows'],
@@ -771,6 +807,8 @@ plt.tight_layout()'''
     bundle_cell.source = '''from fraud_detection.upstream.bundle import load_bundle_config, sha256_file
 
 BUNDLE_CONFIG = PROJECT_ROOT / 'configs/upstream/ieee_cis_v1.yaml'
+import shutil
+
 BUNDLE_DIR = DRIVE_ROOT / 'upstream/ieee-cis-upstream-v1'
 bundle_config = load_bundle_config(BUNDLE_CONFIG)
 
@@ -789,11 +827,10 @@ if (BUNDLE_DIR / 'upstream_bundle_manifest.json').exists():
         ):
             stale_files.append(logical_name)
     if stale_files:
-        raise RuntimeError(
-            'The existing immutable bundle was built from different upstream artifacts: '
-            f'{stale_files}. Do not silently overwrite it. Archive/remove this unpublished '
-            'local bundle or create a new bundle ID, then rerun this cell.'
-        )
+        print('Replacing stale unpublished bundle:', stale_files)
+        shutil.rmtree(BUNDLE_DIR)
+
+if (BUNDLE_DIR / 'upstream_bundle_manifest.json').exists():
     command = [
         sys.executable, '-m', 'fraud_detection.cli', 'verify-upstream-bundle',
         '--bundle-dir', str(BUNDLE_DIR),
@@ -812,6 +849,13 @@ display(pd.DataFrame([bundle_result]))
 print('Agent-track input:', BUNDLE_DIR)'''
     bundle_heading = _cell_containing(notebook, "Freeze the hand-off bundle")
     bundle_heading.source = bundle_heading.source.replace("## 4.", "## 5.")
+    bundle_heading.source = bundle_heading.source.replace(
+        "contract and records a SHA-256 digest for every file. Re-running the Agent track\n"
+        "does not retrain this model.",
+        "contract and records a SHA-256 digest for every file. If this unpublished bundle\n"
+        "contains older training outputs, the cell replaces that bundle with the current\n"
+        "outputs. Re-running the Agent track does not retrain this model.",
+    )
     notebook.cells[-1].source = """## Evidence boundary
 
 - The upstream model and review router are frozen before Agent/Qwen comparisons.

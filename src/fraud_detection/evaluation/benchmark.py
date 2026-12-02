@@ -109,15 +109,16 @@ def freeze_benchmark(
     _validate_prompt_selection(spec, selection_report, selected_prompt)
 
     predictions = pd.read_parquet(predictions_path)
-    required_prediction_columns = set(POPULATION_COLUMNS + LABEL_COLUMNS)
+    required_prediction_columns = set(POPULATION_COLUMNS)
     if missing := required_prediction_columns - set(predictions):
         raise ValueError(f"Review predictions are missing columns: {sorted(missing)}")
-    predictions = predictions[POPULATION_COLUMNS + ["is_fraud"]].copy()
+    if "is_fraud" in predictions or "ground_truth" in predictions:
+        raise ValueError("Model-visible review predictions must not contain labels")
+    predictions = predictions[POPULATION_COLUMNS].copy()
     predictions["transaction_id"] = predictions["transaction_id"].astype(str)
     predictions["event_time"] = pd.to_datetime(predictions["event_time"], utc=True)
-    predictions["is_fraud"] = predictions["is_fraud"].astype(int)
     _validate_prediction_population(spec, predictions)
-    _validate_against_canonical(spec, canonical_data_path, predictions)
+    predictions = _validate_against_canonical(spec, canonical_data_path, predictions)
 
     benchmark_splits = list(spec["cohort"]["source_splits"])
     population = predictions.loc[predictions["split"].isin(benchmark_splits)].copy()
@@ -419,8 +420,6 @@ def _validate_prediction_population(spec: dict[str, Any], predictions: pd.DataFr
     expected_splits = set(spec["cohort"]["source_splits"])
     if not expected_splits <= set(predictions["split"].astype(str)):
         raise ValueError("Predictions do not contain both validation and test")
-    if not predictions["is_fraud"].isin([0, 1]).all():
-        raise ValueError("is_fraud must be binary")
     if not np.isfinite(predictions["amount"].astype(float)).all():
         raise ValueError("amount contains non-finite values")
     if (predictions["amount"].astype(float) < 0).any():
@@ -448,7 +447,7 @@ def _validate_output_metadata(
 
 def _validate_against_canonical(
     spec: dict[str, Any], canonical_path: Path, predictions: pd.DataFrame
-) -> None:
+) -> pd.DataFrame:
     canonical = pd.read_parquet(
         canonical_path, columns=["transaction_id", "event_time", "is_fraud"]
     )
@@ -469,20 +468,21 @@ def _validate_against_canonical(
     if observed_end != str(spec["dataset"]["expected_end"]):
         raise ValueError(f"Canonical end date is {observed_end}, expected {spec['dataset']['expected_end']}")
     lookup = canonical.set_index("transaction_id")[["event_time", "is_fraud"]]
-    checked = predictions[["transaction_id", "event_time", "is_fraud"]].merge(
+    checked = predictions.merge(
         lookup,
         left_on="transaction_id",
         right_index=True,
         how="left",
-        suffixes=("_prediction", "_canonical"),
+        suffixes=("", "_canonical"),
         validate="one_to_one",
     )
     if checked["event_time_canonical"].isna().any():
         raise ValueError("Predictions contain transaction IDs absent from canonical data")
-    if not checked["event_time_prediction"].eq(checked["event_time_canonical"]).all():
+    if not checked["event_time"].eq(checked["event_time_canonical"]).all():
         raise ValueError("Prediction event times differ from canonical data")
-    if not checked["is_fraud_prediction"].eq(checked["is_fraud_canonical"]).all():
-        raise ValueError("Prediction labels differ from canonical data")
+    if not checked["is_fraud"].isin([0, 1]).all():
+        raise ValueError("Canonical outcome labels must be binary")
+    return checked.drop(columns=["event_time_canonical"])
 
 
 def _validate_frozen_cohorts(

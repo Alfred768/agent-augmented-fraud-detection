@@ -78,10 +78,8 @@ def main() -> None:
         response = processor.decode(
             generated[0, inputs.input_ids.shape[1] :], skip_special_tokens=True
         ).strip()
-        outputs.append(
-            {
+        output = {
                 "transaction_id": row["transaction_id"],
-                "ground_truth": int(row["ground_truth"]),
                 "amount": float(row["amount"]),
                 "event_time": row["event_time"],
                 "upstream_score": float(row["upstream_score"]),
@@ -96,7 +94,9 @@ def main() -> None:
                 "model": args.model,
                 "revision": args.revision,
             }
-        )
+        if row.get("split") != "test" and "ground_truth" in row:
+            output["ground_truth"] = int(row["ground_truth"])
+        outputs.append(output)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(outputs).to_parquet(args.output, index=False)

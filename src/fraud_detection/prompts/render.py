@@ -52,11 +52,9 @@ def render_review_prompts(
                 related_history=customer_history,
             )
             package = prompt_builder.build(request)
-            prompts.append(
-                {
+            record = {
                     "transaction_id": current.transaction_id,
                     "messages": package.messages,
-                    "ground_truth": int(row.is_fraud),
                     "amount": float(row.amount),
                     "event_time": current.event_time.isoformat(),
                     "upstream_score": float(row.upstream_score),
@@ -66,7 +64,9 @@ def render_review_prompts(
                     "approximate_tokens": package.approximate_tokens,
                     "history_events": package.history_events,
                 }
-            )
+            if record["split"] != "test":
+                record["ground_truth"] = int(row.is_fraud)
+            prompts.append(record)
         histories[current.customer_id].append(current)
     return prompts
 

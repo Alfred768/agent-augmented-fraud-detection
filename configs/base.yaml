@@ -18,7 +18,7 @@ split:
   test_fraction: 0.15
 
 model:
-  candidates: [logistic_regression, hist_gradient_boosting, random_forest]
+  candidates: [logistic_regression, hist_gradient_boosting, hist_gradient_boosting_native, random_forest]
   max_source_numeric_features: 256
   selection_metric: average_precision
   threshold_objective: dollar_recall_under_constraints

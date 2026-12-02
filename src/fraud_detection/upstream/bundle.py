@@ -142,6 +142,12 @@ def sha256_file(path: str | Path) -> str:
 
 def _validate_prediction_contract(path: Path, contract: dict[str, Any]) -> int:
     required_columns = set(contract["prediction_columns"])
+    # Read schema without materializing prediction rows.
+    import pyarrow.parquet as pq
+
+    schema_columns = set(pq.ParquetFile(path).schema.names)
+    if "is_fraud" in schema_columns or "ground_truth" in schema_columns:
+        raise ValueError("Review predictions must not contain outcome labels")
     predictions = pd.read_parquet(path, columns=sorted(required_columns))
     if missing := required_columns - set(predictions):
         raise ValueError(f"Review predictions are missing columns: {sorted(missing)}")

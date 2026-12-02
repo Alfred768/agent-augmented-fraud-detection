@@ -100,8 +100,8 @@ def select_router_policy(
 ) -> RouterSelection:
     """Select an auditable capacity policy on validation data only.
 
-    The objective is fraud-value coverage by rows that are either blocked upstream or made
-    eligible for review. Reviewer accuracy is deliberately absent because the router is frozen
+    The objective prioritizes the number of fraud rows reached by block or review,
+    then their value. Reviewer accuracy is absent because the router is frozen
     before candidate LLMs are compared.
     """
     required = {"upstream_score", "is_fraud", "amount"}
@@ -180,8 +180,8 @@ def select_router_policy(
                 block_precision=block_precision,
             )
             objective = (
-                coverage,
                 count_coverage,
+                coverage,
                 -review_rate,
                 float(block_threshold),
             )
