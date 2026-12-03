@@ -239,7 +239,7 @@ print(f'Passed: {len(registry)} variants × {len(reference_ids):,} identical val
             """
 ## 5. Optional frozen-base-model inference
 
-This is the only expensive step. Use the same GPU session, model ID, immutable revision, deterministic decoding, parser, and row set for every variant. Do not compare one prompt on a debug subset with another prompt on the full cohort.
+This is the only expensive step. Use the same GPU session, model ID, immutable revision, deterministic decoding, parser, and row set for every variant. Progress is printed every 100 transactions, and each variant saves a `.partial.jsonl` checkpoint that can resume after an interruption. The final Parquet appears only when that variant is complete. Do not compare one prompt on a debug subset with another prompt on the full cohort.
 """
         ),
         code(
@@ -254,7 +254,7 @@ if RUN_PROMPT_INFERENCE:
     print('Frozen model:', MODEL_ID, MODEL_REVISION)
     for name in registry:
         output_path = OUTPUT_DIR / f'{name}-validation.parquet'
-        result = subprocess.run([
+        process = subprocess.Popen([
             sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
             '--model', MODEL_ID,
             '--revision', MODEL_REVISION,
@@ -262,11 +262,11 @@ if RUN_PROMPT_INFERENCE:
             '--split', 'validation',
             '--output', str(output_path),
             '--limit', str(EVAL_LIMIT),
-        ], capture_output=True, text=True)
-        if result.stdout:
-            print(result.stdout)
-        if result.returncode != 0:
-            raise RuntimeError(f'{name} inference exited with {result.returncode}:\\n{result.stderr[-16000:]}')
+        ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        for line in process.stdout:
+            print(line, end='', flush=True)
+        if process.wait() != 0:
+            raise RuntimeError(f'{name} inference failed; see its traceback above.')
 else:
     print('Prompts are ready. Set RUN_PROMPT_INFERENCE=True on a Colab GPU to evaluate them.')
 """
