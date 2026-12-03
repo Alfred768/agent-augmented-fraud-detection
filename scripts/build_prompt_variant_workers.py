@@ -25,6 +25,7 @@ import sys
 import pandas as pd
 
 VARIANT_NAME = '__VARIANT__'
+MAX_PROMPT_LENGTH = 16384  # Evaluation guardrail; never truncates a prompt.
 PROMPT_DIR = DRIVE_ROOT / 'data/processed/prompt-variants'
 OUTPUT_DIR = DRIVE_ROOT / 'artifacts/prompt-engineering'
 
@@ -62,7 +63,17 @@ print('Variant:', VARIANT_NAME)
 print('Model:', MODEL_ID)
 print('Commit:', MODEL_REVISION)
 print('Expected rows:', expected['rows'])
-print('Existing checkpoint:', output.with_suffix('.partial.jsonl'))
+print('Maximum input tokens:', MAX_PROMPT_LENGTH)
+checkpoint = output.with_suffix('.partial.jsonl')
+if output.exists():
+    print('Final output already exists:', output)
+elif checkpoint.exists():
+    with checkpoint.open('rb') as handle:
+        saved_rows = sum(chunk.count(b'\\n') for chunk in iter(lambda: handle.read(1024 * 1024), b''))
+    print(f'Resuming checkpoint: {saved_rows:,}/{expected["rows"]:,} completed rows at {checkpoint}')
+else:
+    print('No checkpoint yet; inference will start from row 1.')
+print('Run the next cell to generate or verify the final output.')
 '''
 
 RUN_CODE = '''process = subprocess.Popen([
@@ -70,6 +81,7 @@ RUN_CODE = '''process = subprocess.Popen([
     '--model', MODEL_ID, '--revision', MODEL_REVISION,
     '--prompts', str(prompts), '--split', 'validation',
     '--output', str(output), '--limit', '0',
+    '--max-prompt-length', str(MAX_PROMPT_LENGTH),
 ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 for line in process.stdout:
     print(line, end='', flush=True)

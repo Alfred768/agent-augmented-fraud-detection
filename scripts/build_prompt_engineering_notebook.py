@@ -105,6 +105,7 @@ MODEL_REVISION = None  # Resolved to a fixed Hugging Face commit before inferenc
 RUN_PROMPT_INFERENCE = True
 INFERENCE_VARIANTS = ['current_only_v0']  # Other variants run in separate worker notebooks.
 EVAL_LIMIT = 0  # Must remain zero for prompt selection.
+MAX_PROMPT_LENGTH = 16384  # Evaluation guardrail; no truncation.
 
 for path in [PROMPT_DIR, OUTPUT_DIR, REPORT_PATH.parent, CANONICAL_PROMPTS.parent]:
     path.mkdir(parents=True, exist_ok=True)
@@ -240,7 +241,7 @@ print(f'Passed: {len(registry)} variants × {len(reference_ids):,} identical val
             """
 ## 5. Optional frozen-base-model inference
 
-This step runs `current_only_v0`. The three `03_worker_*.ipynb` notebooks run the other variants independently after all validation prompt files are rendered. Use one model ID, immutable revision, deterministic decoding, and full validation cohort for every variant. Progress is printed every 100 transactions; each variant has its own `.partial.jsonl` checkpoint and final Parquet. Keep GPU type consistent if comparing Colab latency across variants.
+This step runs `current_only_v0`. The three `03_worker_*.ipynb` notebooks run the other variants independently after all validation prompt files are rendered. Use one model ID, immutable revision, deterministic decoding, and full validation cohort for every variant. The 16,384-token inference ceiling is a guardrail, not truncation. Progress is printed every 100 transactions; each variant has its own `.partial.jsonl` checkpoint and final Parquet. Keep GPU type consistent if comparing Colab latency across variants.
 """
         ),
         code(
@@ -282,6 +283,7 @@ if RUN_PROMPT_INFERENCE:
             '--split', 'validation',
             '--output', str(output_path),
             '--limit', str(EVAL_LIMIT),
+            '--max-prompt-length', str(MAX_PROMPT_LENGTH),
         ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         for line in process.stdout:
             print(line, end='', flush=True)
@@ -401,6 +403,13 @@ Selection happens on validation only. After selection, re-render the chosen prom
             """
 if decision and decision['selected_prompt']:
     selected_name = decision['selected_prompt']
+    selected_max_tokens = int(outputs[selected_name]['prompt_tokens'].max())
+    if selected_max_tokens > 8192:
+        raise RuntimeError(
+            f'Selected prompt reaches {selected_max_tokens:,} input tokens, but notebooks 05/06 '
+            'are configured for 8,192. Shorten and version this prompt, then repeat the '
+            'validation comparison before freezing it for training.'
+        )
     subprocess.run([
         sys.executable, '-m', 'fraud_detection.cli', 'build-prompts',
         '--config', str(CONFIG),
