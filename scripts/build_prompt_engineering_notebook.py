@@ -103,6 +103,7 @@ CANONICAL_PROMPTS = DRIVE_ROOT / 'data/processed/review_prompts.jsonl'
 MODEL_ID = 'Qwen/Qwen3.5-4B'
 MODEL_REVISION = None  # Resolved to a fixed Hugging Face commit before inference.
 RUN_PROMPT_INFERENCE = True
+INFERENCE_VARIANTS = ['current_only_v0']  # Other variants run in separate worker notebooks.
 EVAL_LIMIT = 0  # Must remain zero for prompt selection.
 
 for path in [PROMPT_DIR, OUTPUT_DIR, REPORT_PATH.parent, CANONICAL_PROMPTS.parent]:
@@ -239,11 +240,28 @@ print(f'Passed: {len(registry)} variants × {len(reference_ids):,} identical val
             """
 ## 5. Optional frozen-base-model inference
 
-This is the only expensive step. Use the same GPU session, model ID, immutable revision, deterministic decoding, parser, and row set for every variant. Progress is printed every 100 transactions, and each variant saves a `.partial.jsonl` checkpoint that can resume after an interruption. The final Parquet appears only when that variant is complete. Do not compare one prompt on a debug subset with another prompt on the full cohort.
+This step runs `current_only_v0`. The three `03_worker_*.ipynb` notebooks run the other variants independently after all validation prompt files are rendered. Use one model ID, immutable revision, deterministic decoding, and full validation cohort for every variant. Progress is printed every 100 transactions; each variant has its own `.partial.jsonl` checkpoint and final Parquet. Keep GPU type consistent if comparing Colab latency across variants.
 """
         ),
         code(
             """
+reference_output = OUTPUT_DIR / 'current_only_v0-validation.parquet'
+reference_checkpoint = OUTPUT_DIR / 'current_only_v0-validation.partial.jsonl'
+if MODEL_REVISION is None and reference_output.exists():
+    reference = pd.read_parquet(reference_output, columns=['model', 'revision']).iloc[0]
+    if reference['model'] != MODEL_ID:
+        raise ValueError('Existing baseline output uses a different model ID.')
+    MODEL_REVISION = str(reference['revision'])
+elif MODEL_REVISION is None and reference_checkpoint.exists():
+    with reference_checkpoint.open(encoding='utf-8') as handle:
+        first_line = handle.readline()
+    if not first_line:
+        raise RuntimeError('Existing baseline checkpoint has no saved rows.')
+    reference = json.loads(first_line)
+    if reference['model'] != MODEL_ID:
+        raise ValueError('Existing baseline checkpoint uses a different model ID.')
+    MODEL_REVISION = str(reference['revision'])
+
 if RUN_PROMPT_INFERENCE:
     from huggingface_hub import HfApi
     if MODEL_REVISION is None:
@@ -252,7 +270,9 @@ if RUN_PROMPT_INFERENCE:
         raise ValueError('MODEL_REVISION must be a 40-character Hugging Face commit SHA, not a model ID.')
     assert EVAL_LIMIT == 0, 'Selection requires the complete routed validation cohort.'
     print('Frozen model:', MODEL_ID, MODEL_REVISION)
-    for name in registry:
+    if not set(INFERENCE_VARIANTS) <= set(registry):
+        raise ValueError(f'Unknown inference variants: {set(INFERENCE_VARIANTS) - set(registry)}')
+    for name in INFERENCE_VARIANTS:
         output_path = OUTPUT_DIR / f'{name}-validation.parquet'
         process = subprocess.Popen([
             sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
@@ -292,6 +312,10 @@ if missing_outputs:
     print('\\n'.join(missing_outputs))
 else:
     outputs = {name: pd.read_parquet(path) for name, path in output_paths.items()}
+    for name, frame in outputs.items():
+        expected = manifest['variants'][name]
+        if len(frame) != expected['rows'] or not frame['model'].eq(MODEL_ID).all() or not frame['revision'].eq(MODEL_REVISION).all() or not frame['prompt_sha256'].eq(expected['file_sha256']).all():
+            raise ValueError(f'{name}: inference output does not match the frozen model, revision, prompt file, or cohort size')
     report = evaluate_prompt_variants(population, outputs)
     gate_values = yaml.safe_load(GATE_CONFIG.read_text())
     gates = PromptPromotionGates(**gate_values)
