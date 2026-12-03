@@ -25,7 +25,7 @@ def build_prompt_notebook() -> None:
             """
 # 03 — Prompt engineering before post-training
 
-**Outcome:** prove that the production reviewer receives all five evidence components, measure how prompt changes alter a *frozen* Qwen3.5-9B reviewer, select a prompt on validation data, and decide whether model-weight post-training is justified.
+**Outcome:** prove that the production reviewer receives all five evidence components, measure how prompt changes alter a *frozen* Qwen3.5-4B reviewer, select a prompt on validation data, and decide whether model-weight post-training is justified.
 
 This notebook does not assume that post-training must win. A prompt-only solution is the preferred result when it clears the predeclared quality and operational gates.
 """
@@ -100,9 +100,9 @@ OUTPUT_DIR = DRIVE_ROOT / 'artifacts/prompt-engineering'
 REPORT_PATH = DRIVE_ROOT / 'reports/prompt-engineering-validation.json'
 CANONICAL_PROMPTS = DRIVE_ROOT / 'data/processed/review_prompts.jsonl'
 
-MODEL_ID = 'Qwen/Qwen3.5-9B'
-MODEL_REVISION = 'PIN_IMMUTABLE_COMMIT'
-RUN_PROMPT_INFERENCE = False
+MODEL_ID = 'Qwen/Qwen3.5-4B'
+MODEL_REVISION = None  # Resolved to a fixed Hugging Face commit before inference.
+RUN_PROMPT_INFERENCE = True
 EVAL_LIMIT = 0  # Must remain zero for prompt selection.
 
 for path in [PROMPT_DIR, OUTPUT_DIR, REPORT_PATH.parent, CANONICAL_PROMPTS.parent]:
@@ -245,11 +245,16 @@ This is the only expensive step. Use the same GPU session, model ID, immutable r
         code(
             """
 if RUN_PROMPT_INFERENCE:
-    assert MODEL_REVISION != 'PIN_IMMUTABLE_COMMIT', 'Pin the exact Hugging Face commit.'
+    from huggingface_hub import HfApi
+    if MODEL_REVISION is None:
+        MODEL_REVISION = HfApi().model_info(MODEL_ID).sha
+    if MODEL_REVISION == MODEL_ID or len(MODEL_REVISION) != 40:
+        raise ValueError('MODEL_REVISION must be a 40-character Hugging Face commit SHA, not a model ID.')
     assert EVAL_LIMIT == 0, 'Selection requires the complete routed validation cohort.'
+    print('Frozen model:', MODEL_ID, MODEL_REVISION)
     for name in registry:
         output_path = OUTPUT_DIR / f'{name}-validation.parquet'
-        subprocess.run([
+        result = subprocess.run([
             sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
             '--model', MODEL_ID,
             '--revision', MODEL_REVISION,
@@ -257,9 +262,13 @@ if RUN_PROMPT_INFERENCE:
             '--split', 'validation',
             '--output', str(output_path),
             '--limit', str(EVAL_LIMIT),
-        ], check=True)
+        ], capture_output=True, text=True)
+        if result.stdout:
+            print(result.stdout)
+        if result.returncode != 0:
+            raise RuntimeError(f'{name} inference exited with {result.returncode}:\\n{result.stderr[-16000:]}')
 else:
-    print('Prompts are ready. Pin MODEL_REVISION and set RUN_PROMPT_INFERENCE=True on a Colab GPU.')
+    print('Prompts are ready. Set RUN_PROMPT_INFERENCE=True on a Colab GPU to evaluate them.')
 """
         ),
         markdown(
@@ -403,8 +412,10 @@ if decision and decision['selected_prompt']:
     )
     print('Frozen downstream prompt dataset:', CANONICAL_PROMPTS)
     print('Release manifest:', json.dumps(selected_manifest, indent=2))
+elif decision is None:
+    print('Prompt inference is incomplete; run step 5 and then step 6 before notebooks 05 or 06.')
 else:
-    print('No prompt was selected; do not start notebooks 05 or 06.')
+    print('No prompt passed the promotion gates; inspect decision["gate_failures"] before notebooks 05 or 06.')
 """
         ),
         markdown(
@@ -423,7 +434,7 @@ If post-training is justified, keep the selected prompt fixed and proceed:
 
 1. Use only `train_oof` prompt rows for GRPO/SFT optimization.
 2. Use validation rows for checkpoint selection and early stopping.
-3. Keep Qwen3.5-9B, prompt version, reward definition, parser, router, and deterministic policy in the experiment card.
+3. Keep the selected Qwen model and revision, prompt version, reward definition, parser, router, and deterministic policy in the experiment card.
 4. Run notebook 06 for the canonical GRPO/LoRA experiment; notebook 05 contains SFT/DPO ablations.
 5. Merge the selected adapter, then open the test split once in notebook 07.
 6. Compare the post-trained model against both upstream-only and **base Qwen with the selected prompt**. This isolates the benefit of weight updates from the benefit of prompt engineering.
