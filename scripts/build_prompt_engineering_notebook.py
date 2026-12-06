@@ -303,7 +303,26 @@ The primary table reports **population-level** behavior after composing each rev
         code(
             """
 population = pd.read_parquet(PREDICTIONS)
+assert 'is_fraud' not in population.columns, 'Model-visible predictions must remain label-free.'
 population = population.loc[population['split'].eq('validation')].copy()
+population['transaction_id'] = population['transaction_id'].astype(str)
+
+# Labels are loaded only for validation scoring, after prompts and model outputs are frozen.
+validation_labels = pd.read_parquet(
+    CANONICAL_DATA,
+    columns=['transaction_id', 'is_fraud'],
+)
+validation_labels['transaction_id'] = validation_labels['transaction_id'].astype(str)
+population = population.merge(
+    validation_labels,
+    on='transaction_id',
+    how='left',
+    validate='one_to_one',
+)
+if population['is_fraud'].isna().any():
+    missing_label_count = int(population['is_fraud'].isna().sum())
+    raise ValueError(f'Validation labels are missing for {missing_label_count} transactions.')
+population['is_fraud'] = population['is_fraud'].astype(int)
 output_paths = {name: OUTPUT_DIR / f'{name}-validation.parquet' for name in registry}
 missing_outputs = [str(path) for path in output_paths.values() if not path.exists()]
 

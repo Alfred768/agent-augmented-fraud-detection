@@ -43,6 +43,10 @@ This notebook does not train a model and does not score test. It creates the con
 - notebook 01's verified upstream bundle (canonical data, predictions, split, router, and artifact manifests); and
 - notebook 03's validation selection report and selected-prompt manifest.
 
+The three worker notebooks only produce inference outputs. After all four variants have
+finished, return to notebook 03: step 6 writes the validation report and step 8 writes
+the selected-prompt manifest. A worker checkpoint does not finish either step.
+
 **Expected artifacts**
 
 ```text
@@ -101,7 +105,35 @@ required = [
     SELECTED_PROMPT,
 ]
 missing = [str(path) for path in required if not path.exists()]
-assert not missing, 'Run mainline notebooks 01 and 03 first. Missing:\\n' + '\\n'.join(missing)
+if missing:
+    details = []
+    if not PROMPT_REPORT.exists() or not SELECTED_PROMPT.exists():
+        variant_names = yaml.safe_load(
+            (REPO_ROOT / 'configs/prompt/experiment_variants.yaml').read_text()
+        )['variants']
+        output_dir = DRIVE_ROOT / 'artifacts/prompt-engineering'
+        unfinished = [
+            name for name in variant_names
+            if not (output_dir / f'{name}-validation.parquet').exists()
+        ]
+        if unfinished:
+            details.append('Worker outputs still unfinished: ' + ', '.join(unfinished))
+            details.append('A .partial.jsonl checkpoint does not count as a finished output.')
+        elif not PROMPT_REPORT.exists():
+            details.append(
+                'All four inference outputs exist. Reopen notebook 03 and complete its '
+                'comparison step 6, then its prompt-freeze step 8.'
+            )
+        else:
+            decision = json.loads(PROMPT_REPORT.read_text()).get('decision', {})
+            if decision.get('selected_prompt'):
+                details.append('Notebook 03 has a selection report; complete its step 8.')
+            else:
+                details.append(
+                    'Notebook 03 selected no prompt. Inspect the report decision and '
+                    'gate_failures before freezing a benchmark.'
+                )
+    raise FileNotFoundError('Freeze inputs missing:\\n' + '\\n'.join(missing + details))
 print('All freeze inputs exist.')
 """
     ),
