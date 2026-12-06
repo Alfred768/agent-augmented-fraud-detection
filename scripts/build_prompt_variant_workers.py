@@ -14,6 +14,7 @@ VARIANTS = (
     "history_guidance_v1",
     "full_context_v1",
     "full_context_v2",
+    "full_context_v3",
 )
 
 
@@ -103,36 +104,42 @@ print(f'Completed {VARIANT_NAME}: {len(result):,} rows at {output}')
 '''
 
 
+def build_worker(variant: str) -> None:
+    if variant not in VARIANTS:
+        raise ValueError(f"Unknown prompt worker variant: {variant}")
+    name = f"03_worker_{variant}.ipynb"
+    notebook = nbf.v4.new_notebook(
+        cells=[
+            nbf.v4.new_markdown_cell(
+                f"# Prompt inference worker — `{variant}`\n\n"
+                "Run this notebook in its own GPU runtime. Main notebook 03 must first "
+                "render the validation prompt files and `manifest.json`. "
+                "This worker reads those files and writes only its own output and checkpoint "
+                "under `artifacts/prompt-engineering/`. It reads the model ID and commit "
+                "from the main notebook's first checkpoint or completed output. The final "
+                "comparison runs in main notebook 03 after all declared "
+                "outputs are complete."
+            ),
+            nbf.v4.new_code_cell(
+                COLAB_BOOTSTRAP
+                + "\n\nsubprocess.run([sys.executable, '-m', 'pip', 'install', "
+                "'-q', 'transformers>=5.18,<6', 'accelerate>=1'], check=True)"
+            ),
+            nbf.v4.new_code_cell(WORKER_CODE.replace("__VARIANT__", variant)),
+            nbf.v4.new_code_cell(RUN_CODE),
+        ],
+        metadata={
+            "colab": {"name": name},
+            "accelerator": "GPU",
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+        },
+    )
+    nbf.write(notebook, ROOT / "notebooks" / name)
+
+
 def build() -> None:
     for variant in VARIANTS:
-        name = f"03_worker_{variant}.ipynb"
-        notebook = nbf.v4.new_notebook(
-            cells=[
-                nbf.v4.new_markdown_cell(
-                    f"# Prompt inference worker — `{variant}`\n\n"
-                    "Run this notebook in its own GPU runtime. Main notebook 03 must first "
-                    "render the four validation prompt files and `manifest.json`. "
-                    "This worker reads those files and writes only its own output and checkpoint "
-                    "under `artifacts/prompt-engineering/`. It reads the model ID and commit "
-                    "from the main notebook's first checkpoint or completed output. The final "
-                    "comparison runs in main notebook 03 after all four "
-                    "outputs are complete."
-                ),
-                nbf.v4.new_code_cell(
-                    COLAB_BOOTSTRAP
-                    + "\n\nsubprocess.run([sys.executable, '-m', 'pip', 'install', "
-                    "'-q', 'transformers>=5.18,<6', 'accelerate>=1'], check=True)"
-                ),
-                nbf.v4.new_code_cell(WORKER_CODE.replace("__VARIANT__", variant)),
-                nbf.v4.new_code_cell(RUN_CODE),
-            ],
-            metadata={
-                "colab": {"name": name},
-                "accelerator": "GPU",
-                "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
-            },
-        )
-        nbf.write(notebook, ROOT / "notebooks" / name)
+        build_worker(variant)
 
 
 if __name__ == "__main__":

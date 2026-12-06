@@ -42,6 +42,7 @@ from fraud_detection.models.traditional import (
     predict_fraud_probability,
     resolve_feature_columns,
 )
+from fraud_detection.prompts.calibration import build_matured_calibration_examples
 from fraud_detection.prompts.render import iter_review_prompts, render_review_prompts
 from fraud_detection.prompts.variants import cohort_sha256, load_prompt_variants
 from fraud_detection.routing.policy import (
@@ -680,6 +681,9 @@ def _prompt_builder_from_config(
             include_calibration_examples=bool(
                 component_values.get("include_calibration_examples", True)
             ),
+            include_upstream_context=bool(
+                component_values.get("include_upstream_context", False)
+            ),
         ),
     )
 
@@ -811,6 +815,23 @@ def command_build_prompt_variants(args: argparse.Namespace) -> None:
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(json.dumps({"manifest": str(manifest_path), **manifest}, indent=2))
+
+
+def command_build_prompt_calibration(args: argparse.Namespace) -> None:
+    """Build v3 few-shot examples from matured train_oof review rows."""
+    config = load_config(args.config)
+    result = build_matured_calibration_examples(
+        canonical_data_path=args.data,
+        predictions_path=args.predictions,
+        guidance_path=args.guidance,
+        seed_calibration_path=args.seed_calibration,
+        output_path=args.output,
+        manifest_path=args.manifest,
+        prompt_version=args.prompt_version,
+        target_input_tokens=int(args.target_input_tokens),
+        history_size=int(config["prompt"]["history_size"]),
+    )
+    print(json.dumps(result, indent=2))
 
 
 def command_freeze_benchmark(args: argparse.Namespace) -> None:
@@ -949,6 +970,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use validation for prompt selection; do not render test before freezing",
     )
     prompt_variants.set_defaults(func=command_build_prompt_variants)
+
+    prompt_calibration = commands.add_parser(
+        "build-prompt-calibration",
+        help="Build label-matured train_oof few-shot examples for prompt repair",
+    )
+    prompt_calibration.add_argument("--config", required=True)
+    prompt_calibration.add_argument("--data", required=True)
+    prompt_calibration.add_argument("--predictions", required=True)
+    prompt_calibration.add_argument("--guidance", required=True)
+    prompt_calibration.add_argument("--seed-calibration", required=True)
+    prompt_calibration.add_argument("--output", required=True)
+    prompt_calibration.add_argument("--manifest", required=True)
+    prompt_calibration.add_argument(
+        "--prompt-version", default="onramp-context-v3"
+    )
+    prompt_calibration.add_argument("--target-input-tokens", type=int, default=7000)
+    prompt_calibration.set_defaults(func=command_build_prompt_calibration)
 
     freeze = commands.add_parser(
         "freeze-benchmark",

@@ -171,7 +171,13 @@ class FraudDecisionOrchestrator:
             )
 
         prompt_started = time.perf_counter()
-        prompt = self.prompt_builder.build_prepared(evidence)
+        prompt = self.prompt_builder.build_prepared(
+            evidence,
+            upstream_context={
+                "upstream_score": score,
+                "upstream_action": UpstreamAction.REVIEW.value,
+            },
+        )
         prompt_build_ms = _elapsed_ms(prompt_started)
         try:
             review = await self.reviewer.review(prompt)
@@ -413,7 +419,13 @@ class FraudDecisionOrchestrator:
         evidence_prepare_ms = _elapsed_ms(prepare_started)
 
         prompt_started = time.perf_counter()
-        prompt = self.prompt_builder.build_prepared(evidence)
+        prompt = self.prompt_builder.build_prepared(
+            evidence,
+            upstream_context={
+                "upstream_score": request.upstream_score,
+                "upstream_action": request.upstream_action.value,
+            },
+        )
         prompt_build_ms = _elapsed_ms(prompt_started)
         try:
             review = await self.reviewer.review(prompt)

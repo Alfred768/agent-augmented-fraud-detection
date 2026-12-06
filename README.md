@@ -346,6 +346,9 @@ transaction, with leakage checks passing.
 
 Run the same frozen Qwen3.5-9B revision on controlled prompt variants. Compare
 population-level fraud/value metrics, parsing, token use, and latency on validation.
+The v3 repair adds only label-matured `train_oof` calibration examples and the frozen
+upstream router context; existing v0–v2 outputs remain reusable, so only the
+`03_worker_full_context_v3.ipynb` GPU worker is new.
 Expected result: either freeze a sufficient prompt and skip quality-driven training,
 repair an invalid prompt, or record why post-training is justified.
 

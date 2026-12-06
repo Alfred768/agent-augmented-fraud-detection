@@ -30,8 +30,9 @@ def combine_policy_decisions(
     if result.loc[routed, "llm_block"].isna().any():
         count = int(result.loc[routed, "llm_block"].isna().sum())
         raise ValueError(f"Missing LLM decisions for {count} reviewed transactions")
+    llm_block = result["llm_block"].astype("boolean").fillna(False)
     result["final_block"] = result["route_action"].eq("block") | (
-        routed & result["llm_block"].fillna(False).astype(bool)
+        routed & llm_block
     )
     return result
 

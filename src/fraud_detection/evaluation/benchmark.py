@@ -391,6 +391,7 @@ def _validate_prompt_selection(
         "guidance_sha256",
         "calibration_sha256",
         "post_training_recommendation",
+        "block_at_or_above",
     }
     if missing := required - set(selected_prompt):
         raise ValueError(f"Selected prompt manifest is missing fields: {sorted(missing)}")
@@ -400,6 +401,14 @@ def _validate_prompt_selection(
     report_model = selection_report.get("model", {})
     if report_model != selected_prompt["model"]:
         raise ValueError("Prompt selection report and selected manifest use different models")
+    expected_threshold = int(spec["output_contract"]["block_at_or_above"])
+    report_threshold = selection_report.get("action_policy", {}).get(
+        "block_at_or_above"
+    )
+    if int(selected_prompt["block_at_or_above"]) != expected_threshold:
+        raise ValueError("Selected prompt action threshold differs from benchmark spec")
+    if report_threshold is None or int(report_threshold) != expected_threshold:
+        raise ValueError("Prompt selection report action threshold differs from benchmark spec")
     if selected_prompt.get("selection_splits") != [
         spec["cohort"]["prompt_selection_split"]
     ]:

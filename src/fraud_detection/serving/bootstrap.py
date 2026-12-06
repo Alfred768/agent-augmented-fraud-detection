@@ -68,6 +68,9 @@ def build_orchestrator(config_path: str | Path) -> FraudDecisionOrchestrator:
             include_calibration_examples=bool(
                 component_values.get("include_calibration_examples", True)
             ),
+            include_upstream_context=bool(
+                component_values.get("include_upstream_context", False)
+            ),
         ),
     )
 

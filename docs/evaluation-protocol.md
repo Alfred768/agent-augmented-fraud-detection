@@ -34,9 +34,11 @@ ablations, but Coinbase did not publish SFT as a required predecessor.
 
 Run prompt engineering before any quality-driven post-training. The controlled
 validation sequence is current transaction only; history plus guidance; full history,
-summary, guidance, and examples; and improved versioned guidance/examples. Freeze the
-model revision, chat template, decoding, parser, router, action threshold, fallback,
-and review IDs so that only the prompt changes.
+summary, guidance, and examples; improved versioned guidance/examples; and the v3 repair
+variant with deterministic, label-matured `train_oof` examples plus the frozen upstream
+router score. The v3 repair predeclares level 5 as the automatic-decline threshold. Freeze
+the model revision, chat template, decoding, parser, router, action threshold, fallback,
+and review IDs before reading its validation result.
 
 A prompt candidate must pass parse-success, token, legitimate-value-decline, and
 declared serving gates before its quality lift is considered. If the selected prompt

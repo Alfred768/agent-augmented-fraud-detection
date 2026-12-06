@@ -71,6 +71,10 @@ def iter_review_prompts(
                 request_id=f"offline-{current.transaction_id}",
                 current_transaction=current,
                 related_history=customer_history,
+                upstream_metadata={
+                    "upstream_score": float(row.upstream_score),
+                    "upstream_action": str(row.route_action),
+                },
             )
             package = prompt_builder.build(request)
             record = {

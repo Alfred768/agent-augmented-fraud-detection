@@ -175,7 +175,7 @@ python -m fraud_detection.cli freeze-benchmark \
   --split-manifest "$DRIVE_ROOT/artifacts/traditional/public/split_manifest.json" \
   --router-policy "$DRIVE_ROOT/artifacts/traditional/public/router_policy.json" \
   --upstream-artifact-manifest "$DRIVE_ROOT/artifacts/traditional/public/artifact_manifest.json" \
-  --prompt-selection-report "$DRIVE_ROOT/reports/prompt-engineering-validation.json" \
+  --prompt-selection-report "$DRIVE_ROOT/reports/prompt-engineering-v3-validation.json" \
   --selected-prompt-manifest "$DRIVE_ROOT/data/processed/selected_prompt_manifest.json" \
   --output-dir "$DRIVE_ROOT/artifacts/benchmark/contextual-fraud-review-v1"
 ```

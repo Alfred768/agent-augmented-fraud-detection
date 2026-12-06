@@ -1,0 +1,17 @@
+name: full_context_v3
+variant:
+  version: onramp-context-v3
+  target_input_tokens: 7000
+  guidance_path: configs/prompt/review_guidance_v3.md
+  # Main notebook 03 replaces this marker with the generated private Drive artifact.
+  calibration_path: __GENERATED_MATURED_TRAIN_OOF_CALIBRATION__
+  components:
+    include_history: true
+    include_historical_summary: true
+    include_guidance: true
+    include_calibration_examples: true
+    include_upstream_context: true
+  experiment:
+    source_split: train_oof
+    label_maturity_rule: label_available_time <= validation_start
+    block_at_or_above: 5

@@ -44,7 +44,8 @@ This notebook does not assume that post-training must win. A prompt-only solutio
 
 - `data/processed/prompt-variants/*.jsonl`: identical validation cohort rendered with each prompt.
 - `artifacts/prompt-engineering/*-validation.parquet`: frozen-model responses.
-- `reports/prompt-engineering-validation.json`: metrics, gates, and selected prompt.
+- `reports/prompt-engineering-v3-validation.json`: v3 repair metrics, gates, and selected prompt.
+- `data/processed/prompt-variants/calibration_examples_v3*.json`: deterministic matured `train_oof` calibration examples and provenance.
 - `data/processed/review_prompts.jsonl`: the selected prompt re-rendered for `train_oof` and `validation`, used by notebooks 05 and 06.
 
 There is no expected winning variant. The valid result may be “repair the prompt,” “freeze the prompt and skip quality-driven post-training,” or “freeze the best prompt and run post-training.”
@@ -90,14 +91,18 @@ from fraud_detection.evaluation.prompt_experiments import (
 )
 
 CONFIG = PROJECT_ROOT / 'configs/base.yaml'
-VARIANT_REGISTRY = PROJECT_ROOT / 'configs/prompt/experiment_variants.yaml'
+SOURCE_VARIANT_REGISTRY = PROJECT_ROOT / 'configs/prompt/experiment_variants.yaml'
+V3_VARIANT_SPEC = PROJECT_ROOT / 'configs/prompt/experiment_variant_v3.yaml'
 GATE_CONFIG = PROJECT_ROOT / 'configs/prompt/promotion_gates.yaml'
 CANONICAL_DATA = DRIVE_ROOT / 'data/canonical/ieee-cis-vesta-v1.parquet'
 BASELINE = DRIVE_ROOT / 'artifacts/traditional/public'
 PREDICTIONS = BASELINE / 'review_predictions.parquet'
 PROMPT_DIR = DRIVE_ROOT / 'data/processed/prompt-variants'
+VARIANT_REGISTRY = PROMPT_DIR / 'experiment_variants_v3.yaml'
+V3_CALIBRATION = PROMPT_DIR / 'calibration_examples_v3.json'
+V3_CALIBRATION_MANIFEST = PROMPT_DIR / 'calibration_examples_v3.manifest.json'
 OUTPUT_DIR = DRIVE_ROOT / 'artifacts/prompt-engineering'
-REPORT_PATH = DRIVE_ROOT / 'reports/prompt-engineering-validation.json'
+REPORT_PATH = DRIVE_ROOT / 'reports/prompt-engineering-v3-validation.json'
 CANONICAL_PROMPTS = DRIVE_ROOT / 'data/processed/review_prompts.jsonl'
 
 MODEL_ID = 'Qwen/Qwen3.5-4B'
@@ -106,6 +111,7 @@ RUN_PROMPT_INFERENCE = True
 INFERENCE_VARIANTS = ['current_only_v0']  # Other variants run in separate worker notebooks.
 EVAL_LIMIT = 0  # Must remain zero for prompt selection.
 MAX_PROMPT_LENGTH = 16384  # Evaluation guardrail; no truncation.
+BLOCK_AT_OR_ABOVE = 5  # Predeclared for the v3 repair experiment.
 
 for path in [PROMPT_DIR, OUTPUT_DIR, REPORT_PATH.parent, CANONICAL_PROMPTS.parent]:
     path.mkdir(parents=True, exist_ok=True)
@@ -130,7 +136,16 @@ The online path is `evidence store → prepare_online_evidence → FraudPromptBu
         ),
         code(
             """
-registry = yaml.safe_load(VARIANT_REGISTRY.read_text())['variants']
+registry_document = yaml.safe_load(SOURCE_VARIANT_REGISTRY.read_text())
+v3_document = yaml.safe_load(V3_VARIANT_SPEC.read_text())
+v3_name = v3_document['name']
+v3_values = v3_document['variant']
+v3_values['calibration_path'] = str(V3_CALIBRATION)
+registry_document['variants'][v3_name] = v3_values
+VARIANT_REGISTRY.write_text(
+    yaml.safe_dump(registry_document, sort_keys=False), encoding='utf-8'
+)
+registry = registry_document['variants']
 component_table = pd.DataFrame({
     name: {
         'current_transaction': True,
@@ -138,6 +153,7 @@ component_table = pd.DataFrame({
         'historical_summary': values['components']['include_historical_summary'],
         'fraud_guidance': values['components']['include_guidance'],
         'calibration_examples': values['components']['include_calibration_examples'],
+        'upstream_router_context': values['components'].get('include_upstream_context', False),
         'version': values['version'],
     }
     for name, values in registry.items()
@@ -155,12 +171,30 @@ The ablation sequence answers increasingly specific questions:
 - `history_guidance_v1`: do raw sequence context and reviewer guidance help?
 - `full_context_v1`: does adding engineered summaries and examples help?
 - `full_context_v2`: does clearer sequence reasoning, counterevidence, and calibration improve behavior without changing weights?
+- `full_context_v3`: do matured `train_oof` examples plus the frozen upstream score repair the near-random risk ranking while reserving level 5 for automatic decline?
 
 Every variant must contain the same transaction IDs in the same order.
 """
         ),
         code(
             """
+subprocess.run([
+    sys.executable, '-m', 'fraud_detection.cli', 'build-prompt-calibration',
+    '--config', str(CONFIG),
+    '--data', str(CANONICAL_DATA),
+    '--predictions', str(PREDICTIONS),
+    '--guidance', str(PROJECT_ROOT / registry['full_context_v3']['guidance_path']),
+    '--seed-calibration', str(PROJECT_ROOT / 'configs/prompt/calibration_examples_v2.json'),
+    '--output', str(V3_CALIBRATION),
+    '--manifest', str(V3_CALIBRATION_MANIFEST),
+    '--prompt-version', registry['full_context_v3']['version'],
+    '--target-input-tokens', str(registry['full_context_v3']['target_input_tokens']),
+], check=True)
+v3_calibration_manifest = json.loads(V3_CALIBRATION_MANIFEST.read_text())
+display(pd.DataFrame(v3_calibration_manifest['selection'])[[
+    'risk_level', 'rationale', 'upstream_score', 'score_quantile_target',
+]])
+
 subprocess.run([
     sys.executable, '-m', 'fraud_detection.cli', 'build-prompt-variants',
     '--config', str(CONFIG),
@@ -191,8 +225,10 @@ def read_jsonl(path):
         return [json.loads(line) for line in handle if line.strip()]
 
 full_rows = read_jsonl(PROMPT_DIR / 'full_context_v2.jsonl')
+v3_rows = read_jsonl(PROMPT_DIR / 'full_context_v3.jsonl')
 assert full_rows, 'The frozen upstream bundle contains an empty validation review cohort.'
-sample = full_rows[0]
+assert v3_rows, 'The v3 prompt repair contains an empty validation review cohort.'
+sample = v3_rows[0]
 final_payload = json.loads(sample['messages'][-1]['content'])
 visible_text = json.dumps(sample['messages'], sort_keys=True)
 
@@ -208,6 +244,7 @@ print('\\nMOST RECENT PRIOR EVENTS\\n', json.dumps(final_payload['strictly_prior
 assert 'current_transaction' in final_payload
 assert 'historical_summary' in final_payload
 assert 'strictly_prior_transactions' in final_payload
+assert 'upstream_context' in final_payload
 assert 'is_fraud' not in visible_text and 'ground_truth' not in visible_text
 """
         ),
@@ -241,7 +278,7 @@ print(f'Passed: {len(registry)} variants × {len(reference_ids):,} identical val
             """
 ## 5. Optional frozen-base-model inference
 
-This step runs `current_only_v0`. The three `03_worker_*.ipynb` notebooks run the other variants independently after all validation prompt files are rendered. Use one model ID, immutable revision, deterministic decoding, and full validation cohort for every variant. The 16,384-token inference ceiling is a guardrail, not truncation. Progress is printed every 100 transactions; each variant has its own `.partial.jsonl` checkpoint and final Parquet. Keep GPU type consistent if comparing Colab latency across variants.
+This step runs `current_only_v0`. The four `03_worker_*.ipynb` notebooks run the other variants independently after all validation prompt files are rendered. Only the new `full_context_v3` worker needs to run when the four earlier outputs already exist. Use one model ID, immutable revision, deterministic decoding, and full validation cohort for every variant. The 16,384-token inference ceiling is a guardrail, not truncation. Progress is printed every 100 transactions; each variant has its own `.partial.jsonl` checkpoint and final Parquet. Keep GPU type consistent if comparing Colab latency across variants.
 """
         ),
         code(
@@ -337,11 +374,14 @@ else:
         expected = manifest['variants'][name]
         if len(frame) != expected['rows'] or not frame['model'].eq(MODEL_ID).all() or not frame['revision'].eq(MODEL_REVISION).all() or not frame['prompt_sha256'].eq(expected['file_sha256']).all():
             raise ValueError(f'{name}: inference output does not match the frozen model, revision, prompt file, or cohort size')
-    report = evaluate_prompt_variants(population, outputs)
+    report = evaluate_prompt_variants(
+        population, outputs, block_at_or_above=BLOCK_AT_OR_ABOVE
+    )
     gate_values = yaml.safe_load(GATE_CONFIG.read_text())
     gates = PromptPromotionGates(**gate_values)
     decision = select_prompt_or_recommend_post_training(report, gates)
     report['model'] = {'id': MODEL_ID, 'revision': MODEL_REVISION}
+    report['action_policy'] = {'block_at_or_above': BLOCK_AT_OR_ABOVE}
     report['gates'] = gate_values
     report['decision'] = decision
     REPORT_PATH.write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -351,13 +391,16 @@ else:
         rows[name] = {
             **result['population'],
             'parse_success_rate': result['reviewer']['parse_success_rate'],
+            'reviewer_roc_auc': result['reviewer'].get('roc_auc'),
+            'reviewer_average_precision': result['reviewer']['average_precision'],
             **result['serving'],
         }
     comparison = pd.DataFrame(rows).T
     display(comparison[[
         'precision', 'recall', 'f1', 'dollar_weighted_recall',
         'legitimate_value_decline_rate', 'block_rate',
-        'parse_success_rate', 'mean_prompt_tokens', 'p95_latency_s',
+        'parse_success_rate', 'reviewer_roc_auc', 'reviewer_average_precision',
+        'mean_prompt_tokens', 'p95_latency_s',
     ]])
     print(json.dumps(decision, indent=2))
     print('Saved:', REPORT_PATH)
@@ -451,6 +494,8 @@ if decision and decision['selected_prompt']:
         'prompt_variants_manifest': str(PROMPT_DIR / 'manifest.json'),
         'selection_report': str(REPORT_PATH),
         'post_training_recommendation': decision['next_step'],
+        'block_at_or_above': BLOCK_AT_OR_ABOVE,
+        'calibration_manifest': str(V3_CALIBRATION_MANIFEST),
         'production_prompt_config': {
             'version': selected_spec['version'],
             'target_input_tokens': selected_spec['target_input_tokens'],
@@ -576,7 +621,7 @@ assert 'is_fraud' not in population.columns
 print('Sealed test rows:', len(population), 'review rows:', population.route_action.eq('review').sum())"""
     notebook.cells[5].source = """RUN_TEST_INFERENCE = False
 PROMPTS = DRIVE_ROOT / 'data/processed/test_review_prompts.jsonl'
-PROMPT_SELECTION_REPORT = DRIVE_ROOT / 'reports/prompt-engineering-validation.json'
+PROMPT_SELECTION_REPORT = DRIVE_ROOT / 'reports/prompt-engineering-v3-validation.json'
 SELECTED_PROMPT_MANIFEST = DRIVE_ROOT / 'data/processed/selected_prompt_manifest.json'
 PROMPT_VARIANTS = PROJECT_ROOT / 'configs/prompt/experiment_variants.yaml'
 prompt_report = (
@@ -754,7 +799,7 @@ def update_training_notebooks() -> None:
         "notebook 03's validation-selected `review_prompts.jsonl`",
     )
     setup_addition = """
-PROMPT_SELECTION_REPORT = DRIVE_ROOT / 'reports/prompt-engineering-validation.json'
+PROMPT_SELECTION_REPORT = DRIVE_ROOT / 'reports/prompt-engineering-v3-validation.json'
 SELECTED_PROMPT_MANIFEST = DRIVE_ROOT / 'data/processed/selected_prompt_manifest.json'
 assert PROMPT_SELECTION_REPORT.exists(), 'Run notebook 03 and select a prompt first.'
 assert SELECTED_PROMPT_MANIFEST.exists(), 'Notebook 03 did not freeze the selected prompt.'
@@ -855,7 +900,7 @@ print('Full-population validation scorecard:', validation_report)
         "notebook 03's selected, frozen prompts",
     )
     grpo_addition = """
-PROMPT_SELECTION_REPORT = DRIVE_ROOT / 'reports/prompt-engineering-validation.json'
+PROMPT_SELECTION_REPORT = DRIVE_ROOT / 'reports/prompt-engineering-v3-validation.json'
 assert PROMPT_SELECTION_REPORT.exists(), 'Run notebook 03 before post-training.'
 prompt_decision = json.loads(PROMPT_SELECTION_REPORT.read_text())['decision']
 assert prompt_decision['next_step'] == 'run_post_training_experiment_with_the_selected_prompt', (

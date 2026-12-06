@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from fraud_detection.serving.features import PreparedEvidence, prepare_online_evidence
 from fraud_detection.serving.schemas import RiskDecisionRequest, TransactionEvent
@@ -43,15 +44,20 @@ class PromptComponents:
     include_historical_summary: bool = True
     include_guidance: bool = True
     include_calibration_examples: bool = True
+    include_upstream_context: bool = False
 
     def as_dict(self) -> dict[str, bool]:
-        return {
+        values = {
             "current_transaction": True,
             "recent_transaction_history": self.include_history,
             "engineered_historical_summary": self.include_historical_summary,
             "fraud_review_guidance": self.include_guidance,
             "calibration_examples": self.include_calibration_examples,
         }
+        # Preserve the serialized identity of all pre-v3 prompt variants.
+        if self.include_upstream_context:
+            values["upstream_router_context"] = True
+        return values
 
 
 class FraudPromptBuilder:
@@ -83,9 +89,17 @@ class FraudPromptBuilder:
             evidence_source="request_debug",
             evidence_version="request-v1",
         )
-        return self.build_prepared(evidence)
+        return self.build_prepared(
+            evidence,
+            upstream_context=request.upstream_metadata,
+        )
 
-    def build_prepared(self, evidence: PreparedEvidence) -> PromptPackage:
+    def build_prepared(
+        self,
+        evidence: PreparedEvidence,
+        *,
+        upstream_context: Mapping[str, Any] | None = None,
+    ) -> PromptPackage:
         current = evidence.current_transaction
         # Terminal-level events from other customers are useful aggregate features but must never
         # be disclosed in a customer prompt. Coinbase describes recent activity for the reviewed
@@ -94,6 +108,10 @@ class FraudPromptBuilder:
         base_payload: dict[str, Any] = {
             "current_transaction": _public_event(current),
         }
+        if self.components.include_upstream_context:
+            base_payload["upstream_context"] = _public_upstream_context(
+                upstream_context or {}
+            )
         if self.components.include_historical_summary:
             base_payload["historical_summary"] = evidence.historical_summary
         if self.components.include_history:
@@ -149,4 +167,25 @@ class FraudPromptBuilder:
             prompt_version=self.prompt_version,
             components=self.components.as_dict(),
         )
+
+
+def _public_upstream_context(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Expose only the frozen router facts that are safe model evidence."""
+    raw_score = values.get("upstream_score")
+    score: float | None = None
+    if raw_score is not None:
+        candidate = float(raw_score)
+        if not math.isfinite(candidate) or not 0.0 <= candidate <= 1.0:
+            raise ValueError("upstream_score must be finite and between 0 and 1")
+        score = candidate
+    raw_action = values.get("upstream_action")
+    action = None if raw_action is None else str(raw_action)
+    return {
+        "score": score,
+        "action": action,
+        "interpretation": (
+            "A frozen upstream-model signal, not ground truth. Use it with the supplied "
+            "transaction and strictly prior evidence."
+        ),
+    }
 

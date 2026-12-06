@@ -76,7 +76,13 @@ def _freeze_fixture(tmp_path: Path) -> Path:
     model = {"id": "Qwen/Qwen3.5-9B", "revision": "0123456789abcdef"}
     _write_json(
         selection_report,
-        {"decision": {"selected_prompt": "full_context_v2"}, "model": model},
+        {
+            "decision": {"selected_prompt": "full_context_v2"},
+            "model": model,
+            "action_policy": {
+                "block_at_or_above": spec["output_contract"]["block_at_or_above"]
+            },
+        },
     )
     validation_review_ids = ["tx-1", "tx-2"]
     _write_json(
@@ -90,6 +96,7 @@ def _freeze_fixture(tmp_path: Path) -> Path:
             "guidance_sha256": "guidance-hash",
             "calibration_sha256": "calibration-hash",
             "post_training_recommendation": "run_post_training_experiment_with_the_selected_prompt",
+            "block_at_or_above": spec["output_contract"]["block_at_or_above"],
         },
     )
 

@@ -47,6 +47,7 @@ cohort:
       - engineered_historical_summary
       - fraud_review_guidance
       - calibration_examples
+      - frozen_upstream_router_context
 
 split:
   method: chronological_with_embargoes
@@ -79,7 +80,7 @@ systems:
 output_contract:
   response_regex: '^RISK_LEVEL:\s*[1-5]$'
   risk_levels: [1, 2, 3, 4, 5]
-  block_at_or_above: 4
+  block_at_or_above: 5
   invalid_output_fallback: allow
   upstream_blocks_are_final: true
 
