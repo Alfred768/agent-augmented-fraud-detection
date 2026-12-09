@@ -105,6 +105,8 @@ def train_baf_upstream(
     predictions = pd.concat(
         [oof_predictions, validation_predictions, test_predictions], ignore_index=True
     )
+    if predictions["route_action"].isna().any():
+        raise RuntimeError("BAF router produced missing actions; score/index alignment is invalid")
     predictions["upstream_only_block"] = predictions["upstream_score"].ge(
         predictions["split"].map(
             {

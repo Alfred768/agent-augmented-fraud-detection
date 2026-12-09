@@ -20,6 +20,7 @@ class BafUncertaintyRouter:
     maximum_legitimate_decline_rate: float
 
     def apply(self, scores: pd.Series | np.ndarray) -> pd.Series:
+        index = scores.index if isinstance(scores, pd.Series) else None
         values = np.asarray(scores, dtype=float)
         if not np.isfinite(values).all() or ((values < 0) | (values > 1)).any():
             raise ValueError("BAF upstream scores must be finite probabilities")
@@ -27,7 +28,7 @@ class BafUncertaintyRouter:
         reviewed = margins <= self.review_margin_cutoff
         blocked = ~reviewed & (values >= self.decision_threshold)
         actions = np.where(reviewed, "review", np.where(blocked, "block", "allow"))
-        return pd.Series(actions, dtype="string").astype(str)
+        return pd.Series(actions, index=index, dtype="string").astype(str)
 
     def to_dict(self) -> dict[str, float]:
         return {

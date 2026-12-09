@@ -82,7 +82,10 @@ def test_fixed_baf_prompt_has_stable_schema_and_explicit_missing_values() -> Non
 
 def test_baf_router_reviews_low_margin_cases_and_respects_review_budget() -> None:
     labels = np.array([0] * 100 + [1] * 20)
-    scores = np.concatenate([np.linspace(0.001, 0.20, 100), np.linspace(0.08, 0.95, 20)])
+    scores = pd.Series(
+        np.concatenate([np.linspace(0.001, 0.20, 100), np.linspace(0.08, 0.95, 20)]),
+        index=np.arange(10_000, 10_120),
+    )
     router = select_baf_uncertainty_router(
         labels,
         scores,
@@ -90,6 +93,7 @@ def test_baf_router_reviews_low_margin_cases_and_respects_review_budget() -> Non
         maximum_legitimate_decline_rate=0.01,
     )
     actions = router.apply(scores)
+    assert actions.index.equals(scores.index)
     assert 0.08 <= actions.eq("review").mean() <= 0.12
     assert actions.isin({"allow", "review", "block"}).all()
 
@@ -106,6 +110,7 @@ def test_baf_upstream_creates_temporal_oof_validation_and_test_predictions() -> 
         },
     )
     assert set(result.predictions["split"]) == {"train_oof", "validation", "test"}
+    assert result.predictions["route_action"].notna().all()
     assert set(
         result.predictions.loc[result.predictions["split"].eq("train_oof"), "application_month"]
     ) == {2, 3, 4, 5}
