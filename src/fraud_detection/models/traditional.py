@@ -99,9 +99,7 @@ def resolve_feature_columns(
             maximum=max_source_numeric_features,
         )
     source_categorical = sorted(
-        column
-        for column in frame.columns
-        if column.startswith(IEEE_CIS_CATEGORICAL_PREFIX)
+        column for column in frame.columns if column.startswith(IEEE_CIS_CATEGORICAL_PREFIX)
     )
     return FeatureColumns(
         numeric=(*DEFAULT_FEATURES.numeric, *source_numeric),
@@ -155,12 +153,9 @@ def add_point_in_time_features(frame: pd.DataFrame) -> pd.DataFrame:
     result["event_time"] = pd.to_datetime(result["event_time"], utc=True)
     result["event_hour"] = result["event_time"].dt.hour
     result["event_day_index"] = (
-        (result["event_time"] - result["event_time"].min()).dt.total_seconds()
-        / 86_400.0
+        (result["event_time"] - result["event_time"].min()).dt.total_seconds() / 86_400.0
     ).astype(np.float32)
-    result["amount_cents"] = (
-        result["amount"] - np.floor(result["amount"])
-    ).astype(np.float32)
+    result["amount_cents"] = (result["amount"] - np.floor(result["amount"])).astype(np.float32)
     for name, prior_mean in (
         ("customer_amount_ratio_24h", "customer_prior_amount_mean_24h"),
         ("customer_amount_ratio_168h", "customer_prior_amount_mean_168h"),
@@ -168,9 +163,7 @@ def add_point_in_time_features(frame: pd.DataFrame) -> pd.DataFrame:
     ):
         denominator = result[prior_mean].replace(0, np.nan)
         result[name] = (
-            (result["amount"] / denominator)
-            .replace([np.inf, -np.inf], np.nan)
-            .astype(np.float32)
+            (result["amount"] / denominator).replace([np.inf, -np.inf], np.nan).astype(np.float32)
         )
     uid_fields = {"ieee_num_card1", "ieee_num_addr1", "ieee_num_d1"}
     if uid_fields.issubset(result.columns):
@@ -180,16 +173,17 @@ def add_point_in_time_features(frame: pd.DataFrame) -> pd.DataFrame:
         absolute_day = (
             result["event_time"] - pd.Timestamp("1970-01-01", tz="UTC")
         ).dt.total_seconds() / 86_400.0
-        uid_rows = pd.DataFrame({
-            "card1": result["ieee_num_card1"],
-            "addr1": result["ieee_num_addr1"],
-            "anchor": np.floor(absolute_day - result["ieee_num_d1"]),
-            "amount": result["amount"],
-        }, index=result.index)
-        valid = uid_rows[["card1", "addr1", "anchor"]].notna().all(axis=1)
-        grouped = uid_rows.loc[valid].groupby(
-            ["card1", "addr1", "anchor"], sort=False
+        uid_rows = pd.DataFrame(
+            {
+                "card1": result["ieee_num_card1"],
+                "addr1": result["ieee_num_addr1"],
+                "anchor": np.floor(absolute_day - result["ieee_num_d1"]),
+                "amount": result["amount"],
+            },
+            index=result.index,
         )
+        valid = uid_rows[["card1", "addr1", "anchor"]].notna().all(axis=1)
+        grouped = uid_rows.loc[valid].groupby(["card1", "addr1", "anchor"], sort=False)
         counts = grouped.cumcount()
         prior_sum = grouped["amount"].cumsum() - uid_rows.loc[valid, "amount"]
         prior_mean = prior_sum.div(counts.replace(0, np.nan))
@@ -198,8 +192,10 @@ def add_point_in_time_features(frame: pd.DataFrame) -> pd.DataFrame:
         result["uid_prior_amount_mean"] = np.nan
         result.loc[valid, "uid_prior_amount_mean"] = prior_mean.astype(np.float32)
         result["uid_amount_ratio"] = (
-            result["amount"] / result["uid_prior_amount_mean"].replace(0, np.nan)
-        ).replace([np.inf, -np.inf], np.nan).astype(np.float32)
+            (result["amount"] / result["uid_prior_amount_mean"].replace(0, np.nan))
+            .replace([np.inf, -np.inf], np.nan)
+            .astype(np.float32)
+        )
     else:
         for name in ("uid_prior_count", "uid_prior_amount_mean", "uid_amount_ratio"):
             result[name] = np.nan
@@ -218,6 +214,7 @@ def build_baseline_pipeline(
     random_forest_max_depth: int = 18,
     random_forest_min_samples_leaf: int = 20,
     random_forest_n_jobs: int = 1,
+    lightgbm_n_jobs: int = 1,
     features: FeatureColumns = DEFAULT_FEATURES,
 ) -> Pipeline:
     if candidate_name not in SUPPORTED_MODEL_CANDIDATES:
@@ -292,7 +289,7 @@ def build_baseline_pipeline(
             max_bin=127,
             colsample_bytree=0.8,
             class_weight="balanced",
-            n_jobs=1,
+            n_jobs=lightgbm_n_jobs,
             verbosity=-1,
             random_state=random_state,
         )
@@ -348,4 +345,3 @@ def predict_fraud_probability(
     model: Pipeline | CalibratedFraudModel, frame: pd.DataFrame
 ) -> np.ndarray:
     return model.predict_proba(frame)[:, 1]
-

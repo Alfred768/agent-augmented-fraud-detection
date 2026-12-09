@@ -26,6 +26,7 @@ data = [
 ]
 llm = [
   "accelerate>=1.0",
+  "bitsandbytes>=0.46; platform_system == 'Linux'",
   "datasets>=4.0",
   "peft>=0.18",
   "transformers>=5.18",

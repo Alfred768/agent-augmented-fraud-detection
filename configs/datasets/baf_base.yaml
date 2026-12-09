@@ -1,0 +1,40 @@
+schema_version: 1
+dataset_id: feedzai-baf-base-v1
+role: canonical_main_application_dataset
+
+source:
+  provider: Feedzai
+  task: online_bank_account_opening_fraud
+  repository: https://github.com/feedzai/bank-account-fraud
+  kaggle_dataset: sgpjesus/bank-account-fraud-dataset-neurips-2022
+  file: Base.csv
+  license: CC-BY-NC-ND-4.0
+  license_authority: publisher_datasheet_Q44_and_author_statement
+  license_note: do_not_redistribute_raw_or_transformed_rows; verify_research_use_requirements
+  generated_from_anonymized_real_data: true
+  expected_rows: 1000000
+  expected_fraud_rows: 11029
+
+contract:
+  identifier: application_id
+  target: fraud_bool
+  temporal_partition: month
+  train_months: [0, 1, 2, 3, 4, 5]
+  validation_month: 6
+  test_month: 7
+  excluded_from_models:
+    - fraud_bool
+    - month
+    - device_fraud_count
+  prompt_missing_sentinel_fields:
+    - prev_address_months_count
+    - current_address_months_count
+    - bank_months_count
+    - session_length_in_minutes
+    - device_distinct_emails_8w
+    - intended_balcon_amount
+
+paths_relative_to_drive_root:
+  raw_file: data/raw/baf/Base.csv
+  canonical_file: data/canonical/baf-base-v1.parquet
+  manifest_file: data/canonical/baf-base-v1.manifest.json

@@ -1,0 +1,133 @@
+# BAF application-review experiment
+
+## Research question
+
+Can a fixed Qwen3.5-4B reviewer improve the decisions of a calibrated LightGBM on
+low-confidence bank-account-opening applications, and how much do SFT and GRPO
+change that result?
+
+This is the repository's current main research experiment. It borrows the staged
+idea of traditional model → selective LLM review → deterministic policy, but it is
+not a Coinbase reproduction. The task is bank-account-application fraud, the data
+is Feedzai BAF Base, the reviewer is 4B, and the post-training methods are
+project-owned choices.
+
+Authoritative dataset references:
+
+- [Feedzai BAF repository](https://github.com/feedzai/bank-account-fraud)
+- [BAF paper](https://arxiv.org/abs/2211.13358)
+- [publisher datasheet](https://github.com/feedzai/bank-account-fraud/blob/main/documents/datasheet.pdf)
+- [Kaggle distribution](https://www.kaggle.com/datasets/sgpjesus/bank-account-fraud-dataset-neurips-2022)
+
+The publisher datasheet states CC BY-NC-ND 4.0 in Q44 and its author statement.
+Do not commit or redistribute raw or transformed rows. Confirm that the intended
+research use satisfies the controlling terms; the code repository's Apache-2.0
+license is not the dataset license.
+
+## Frozen evidence contract
+
+The prompt version is `baf-application-review-v1`. Only application values change.
+The system instructions, semantic groups, public field names, missing-value rules,
+output schema, and downstream policy stay fixed across Base, SFT, and GRPO.
+
+The prompt contains:
+
+- the calibrated upstream fraud probability as a prior, not a verdict;
+- all 29 non-target, non-time, non-constant BAF Base decision fields;
+- explicit semantic groups for applicant profile, identity consistency, tenure,
+  contact validation, velocity, device/session behavior, financial request, and
+  request context; and
+- one exact output: `RISK_LEVEL: N`, where `N` is 1–5.
+
+It deliberately contains no invented merchant, destination, payment-method,
+device-ID, terminal history, customer history, few-shot demonstrations, target,
+or month. Official `-1` sentinels are rendered as `MISSING` for the documented
+tenure, session, and device-email fields. Negative intended-balance values are
+also rendered as `MISSING`, as specified by the publisher datasheet.
+
+The deterministic action policy is:
+
+- upstream `allow` → allow;
+- upstream `block` → block;
+- upstream `review` plus LLM level 5 → block; and
+- upstream `review` plus level 1–4 or invalid output → allow.
+
+## Temporal and routing protocol
+
+| Purpose | BAF month(s) |
+|---|---:|
+| forward OOF review training | 2–5 |
+| final LightGBM fit | 0–4 |
+| probability calibration | 5 |
+| threshold/router selection and model selection | 6 |
+| one-time sealed evaluation | 7 |
+
+The LightGBM decision threshold maximizes fraud recall subject to at most 1%
+legitimate-application decline on the selection data. Ten percent of applications
+with the smallest absolute logit margin from that threshold are routed to review.
+The router is deterministic; it is not a random sample.
+
+`train_oof` review rows are the only fine-tuning rows. They are class-balanced for
+SFT and GRPO training. Validation and test preserve natural prevalence.
+
+## Systems compared
+
+1. `upstream_only`: calibrated LightGBM and its selected threshold.
+2. `base`: frozen Qwen3.5-4B on the fixed prompt.
+3. `sft`: independent QLoRA SFT from the frozen base model; legitimate targets map
+   to level 1 and fraud targets map to level 5.
+4. `grpo`: independent QLoRA GRPO from the same frozen base model, with +1 correct,
+   -1 false negative, -4 false positive, and -5 invalid-format reward.
+
+SFT and GRPO do not initialize from each other. This isolates each method's
+incremental effect and avoids a sequential-training confound.
+
+## Metrics and gates
+
+Report on the complete population, not just reviewed rows:
+
+- precision, recall, and F1;
+- legitimate application decline rate;
+- overall block rate and review rate;
+- reviewer ROC-AUC and average precision inside the review cohort;
+- exact parse success; and
+- prompt tokens and inference latency from the raw outputs.
+
+The promotion guardrails are legitimate application decline ≤1% and parse success
+≥99.5%. Among systems satisfying both, recall is the primary selection metric.
+A system that fails is still a valid experimental result; do not repair the prompt
+after observing validation without declaring a new experiment.
+
+## Cost-aware runtime plan
+
+| Stage | First choice | Escalation rule |
+|---|---|---|
+| data, LightGBM, routing | CPU | none |
+| Base/SFT/GRPO inference | T4, 4-bit NF4, FP16 compute | L4 only for measured throughput benefit |
+| SFT QLoRA | L4 | T4 is supported but slower |
+| GRPO QLoRA smoke/full | L4 | A100 only after L4 OOM or lower projected total cost |
+
+Base, SFT, and GRPO final inference must use the same GPU class, quantization,
+prompt file, decoding, and output policy. The model revision, prompt hashes, adapter
+hashes, and repository commit are persisted with artifacts.
+
+## Run order
+
+Each notebook starts from a fresh Colab runtime and reloads durable artifacts from
+Google Drive:
+
+1. [`01_prepare_baf.ipynb`](../notebooks/baf/01_prepare_baf.ipynb)
+2. [`02_upstream_and_router.ipynb`](../notebooks/baf/02_upstream_and_router.ipynb)
+3. [`03_fixed_prompt_and_base.ipynb`](../notebooks/baf/03_fixed_prompt_and_base.ipynb)
+4. [`04_sft.ipynb`](../notebooks/baf/04_sft.ipynb)
+5. [`05_grpo.ipynb`](../notebooks/baf/05_grpo.ipynb)
+6. [`06_frozen_evaluation.ipynb`](../notebooks/baf/06_frozen_evaluation.ipynb)
+
+The notebooks are generated by
+[`scripts/build_baf_notebooks.py`](../scripts/build_baf_notebooks.py). Edit the
+builder and regenerate them rather than hand-editing six copies of shared setup.
+
+Local verification covers schemas, prompt invariants, reward/policy consistency,
+CLI compilation, notebook JSON/code-cell syntax, and unit tests. Full BAF training
+and GPU inference remain unverified until run against the one-million-row dataset
+on Colab; do not describe those results as completed before their artifacts exist.

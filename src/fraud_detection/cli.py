@@ -12,6 +12,13 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from fraud_detection.baf.data import baf_report, canonicalize_baf
+from fraud_detection.baf.evaluation import evaluate_baf_reviewer
+from fraud_detection.baf.prompt import (
+    BafApplicationPromptBuilder,
+    render_baf_review_prompts,
+)
+from fraud_detection.baf.upstream import train_baf_upstream
 from fraud_detection.config import load_config
 from fraud_detection.data.adapters import (
     CANONICAL_COLUMNS,
@@ -108,9 +115,7 @@ def command_canonicalize(args: argparse.Namespace) -> None:
     else:
         source = pd.read_csv(source_path)
     if args.source == "fraud-handbook":
-        canonical = canonicalize_fraud_handbook(
-            source, label_delay_days=args.label_delay_days
-        )
+        canonical = canonicalize_fraud_handbook(source, label_delay_days=args.label_delay_days)
     elif args.source == "paysim":
         if not args.timeline_origin:
             raise ValueError("--timeline-origin with timezone is required for PaySim")
@@ -130,14 +135,144 @@ def command_canonicalize(args: argparse.Namespace) -> None:
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     canonical.to_parquet(output, index=False)
-    report = canonicalization_report(
-        canonical, label_delay_days=args.label_delay_days
-    )
+    report = canonicalization_report(canonical, label_delay_days=args.label_delay_days)
     manifest_path = output.with_suffix(".manifest.json")
-    manifest_path.write_text(
-        json.dumps(report.__dict__, indent=2), encoding="utf-8"
-    )
+    manifest_path.write_text(json.dumps(report.__dict__, indent=2), encoding="utf-8")
     print(json.dumps({"output": str(output), **report.__dict__}, indent=2))
+
+
+def command_canonicalize_baf(args: argparse.Namespace) -> None:
+    source_path = Path(args.input)
+    source = (
+        pd.read_parquet(source_path)
+        if source_path.suffix.lower() in {".parquet", ".pq"}
+        else pd.read_csv(source_path)
+    )
+    canonical = canonicalize_baf(source)
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    canonical.to_parquet(output, index=False)
+    report = baf_report(canonical)
+    manifest = {
+        **asdict(report),
+        "source": str(source_path),
+        "source_sha256": _sha256(source_path),
+        "canonical_sha256": _sha256(output),
+    }
+    manifest_path = output.with_suffix(".manifest.json")
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(json.dumps({"output": str(output), "manifest": str(manifest_path), **manifest}, indent=2))
+
+
+def command_train_baf_upstream(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    applications = pd.read_parquet(args.data)
+    result = train_baf_upstream(
+        applications,
+        model_config=config["upstream"],
+        router_config=config["router"],
+    )
+    artifacts = Path(args.artifacts_dir)
+    artifacts.mkdir(parents=True, exist_ok=True)
+    model_path = artifacts / "model.joblib"
+    joblib.dump(result.model, model_path)
+    prediction_columns = [
+        "application_id",
+        "application_month",
+        "upstream_score",
+        "split",
+        "route_action",
+        "upstream_only_block",
+    ]
+    predictions_path = artifacts / "review_predictions.parquet"
+    result.predictions[prediction_columns].to_parquet(predictions_path, index=False)
+    (artifacts / "router_policy.json").write_text(
+        json.dumps(
+            {
+                "training": result.train_router.to_dict(),
+                "evaluation": result.evaluation_router.to_dict(),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    report = {
+        **result.report,
+        "model_sha256": _sha256(model_path),
+        "predictions_sha256": _sha256(predictions_path),
+    }
+    (artifacts / "metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps({"artifacts_dir": str(artifacts), **report}, indent=2))
+
+
+def command_build_baf_prompts(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    applications = pd.read_parquet(args.data)
+    predictions = pd.read_parquet(args.predictions)
+    builder = BafApplicationPromptBuilder(
+        prompt_version=str(config["prompt"]["version"]),
+        target_input_tokens=int(config["prompt"]["target_input_tokens"]),
+    )
+    records = render_baf_review_prompts(
+        applications,
+        predictions,
+        prompt_builder=builder,
+        splits=args.splits,
+    )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+    manifest = {
+        "output": str(output),
+        "rows": len(records),
+        "splits": list(args.splits),
+        "prompt_version": builder.prompt_version,
+        "template_sha256": builder.template_sha256,
+        "schema_sha256": builder.schema_sha256,
+        "file_sha256": _sha256(output),
+        "cohort_sha256": hashlib.sha256(
+            "\n".join(record["application_id"] for record in records).encode("utf-8")
+        ).hexdigest(),
+    }
+    manifest_path = output.with_suffix(".manifest.json")
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(json.dumps({"manifest": str(manifest_path), **manifest}, indent=2))
+
+
+def command_score_baf_reviewers(args: argparse.Namespace) -> None:
+    applications = pd.read_parquet(args.data, columns=["application_id", "is_fraud"])
+    predictions = pd.read_parquet(args.predictions)
+    population = predictions.merge(
+        applications,
+        on="application_id",
+        how="left",
+        validate="one_to_one",
+    )
+    population = population.loc[population["split"].eq(args.split)].copy()
+    if population["is_fraud"].isna().any():
+        raise ValueError("BAF score population is missing labels")
+    reports: dict[str, Any] = {}
+    for value in args.system:
+        if "=" not in value:
+            raise ValueError("Each --system must use NAME=/path/to/outputs.parquet")
+        name, raw_path = value.split("=", 1)
+        if not name or name in reports:
+            raise ValueError(f"Invalid or duplicate --system value: {value}")
+        outputs = pd.read_parquet(raw_path)
+        if "split" in outputs.columns:
+            outputs = outputs.loc[outputs["split"].eq(args.split)].copy()
+        reports[name] = evaluate_baf_reviewer(
+            population,
+            outputs,
+            block_at_or_above=int(args.block_at_or_above),
+            invalid_fallback=args.invalid_fallback,
+        )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(reports, indent=2), encoding="utf-8")
+    print(json.dumps({"output": str(output), "systems": list(reports)}, indent=2))
 
 
 def _split_manifest(split: Any) -> dict[str, Any]:
@@ -168,13 +303,9 @@ def _make_model(
         learning_rate=float(model_config["learning_rate"]),
         max_leaf_nodes=int(model_config["max_leaf_nodes"]),
         l2_regularization=float(model_config["l2_regularization"]),
-        random_forest_n_estimators=int(
-            model_config.get("random_forest_n_estimators", 160)
-        ),
+        random_forest_n_estimators=int(model_config.get("random_forest_n_estimators", 160)),
         random_forest_max_depth=int(model_config.get("random_forest_max_depth", 18)),
-        random_forest_min_samples_leaf=int(
-            model_config.get("random_forest_min_samples_leaf", 20)
-        ),
+        random_forest_min_samples_leaf=int(model_config.get("random_forest_min_samples_leaf", 20)),
         random_forest_n_jobs=int(model_config.get("random_forest_n_jobs", 1)),
         features=feature_columns,
     )
@@ -188,9 +319,7 @@ def _fit_temporally_calibrated_model(
 ):
     ordered = frame
     if not frame["event_time"].is_monotonic_increasing:
-        ordered = frame.sort_values(["event_time", "transaction_id"]).reset_index(
-            drop=True
-        )
+        ordered = frame.sort_values(["event_time", "transaction_id"]).reset_index(drop=True)
     fraction = float(model_config.get("calibration_fraction", 0.15))
     cut = min(len(ordered) - 1, max(1, int(len(ordered) * (1.0 - fraction))))
     fit_frame = ordered.iloc[:cut]
@@ -247,9 +376,7 @@ def _expanding_oof_scores(
             # Early folds can be too small for a separate calibration window. Skip them rather
             # than mixing future rows or emitting scores on an incompatible scale.
             continue
-        scores = predict_fraud_probability(
-            fold_model, prediction_chunk
-        )
+        scores = predict_fraud_probability(fold_model, prediction_chunk)
         scored_chunk = prediction_chunk[PREDICTION_CONTEXT_COLUMNS].copy()
         scored_chunk["upstream_score"] = scores
         scored_chunk["split"] = "train_oof"
@@ -312,9 +439,7 @@ def _routing_diagnostics(frame: pd.DataFrame) -> dict[str, Any]:
             else float("nan")
         ),
         "review_fraud_prevalence": (
-            float(fraud_review_rows / reviewed_rows)
-            if reviewed_rows
-            else float("nan")
+            float(fraud_review_rows / reviewed_rows) if reviewed_rows else float("nan")
         ),
         "legitimate_block_rows": int((blocked & legitimate).sum()),
         "fraud_allowed_rows": int((allowed & fraud).sum()),
@@ -352,9 +477,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     feature_columns = resolve_feature_columns(
         train,
         labels=train["is_fraud"],
-        max_source_numeric_features=int(
-            model_config.get("max_source_numeric_features", 256)
-        ),
+        max_source_numeric_features=int(model_config.get("max_source_numeric_features", 256)),
     )
     enriched_feature_columns = FeatureColumns(
         numeric=(*feature_columns.numeric, *DERIVED_NUMERIC_FEATURES),
@@ -382,9 +505,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     matured_labels = pd.to_datetime(oof_train["label_available_time"], utc=True)
     train = oof_train.loc[matured_labels <= validation_start]
 
-    candidate_names = list(
-        model_config.get("candidates", ["hist_gradient_boosting"])
-    )
+    candidate_names = list(model_config.get("candidates", ["hist_gradient_boosting"]))
     if not candidate_names or len(candidate_names) != len(set(candidate_names)):
         raise ValueError("model.candidates must be a non-empty list of unique names")
     unknown_candidates = set(candidate_names) - set(SUPPORTED_MODEL_CANDIDATES)
@@ -403,16 +524,15 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     review_periods = pd.Series(
         np.where(
             validation_frame["event_time"].le(validation_midpoint),
-            "earlier_validation", "later_validation",
+            "earlier_validation",
+            "later_validation",
         ),
         index=validation_frame.index,
     )
     for candidate_name in candidate_names:
         print(f"[4/7] Fitting candidate: {candidate_name}", flush=True)
         candidate_features = (
-            enriched_feature_columns
-            if candidate_name == "lightgbm_enriched"
-            else feature_columns
+            enriched_feature_columns if candidate_name == "lightgbm_enriched" else feature_columns
         )
         candidate_model = _fit_temporally_calibrated_model(
             train, model_config, candidate_name, candidate_features
@@ -450,12 +570,8 @@ def command_train_baseline(args: argparse.Namespace) -> None:
                 max_legitimate_value_block_rate=float(
                     router_config["max_legitimate_value_block_rate"]
                 ),
-                minimum_fraud_count_coverage=float(
-                    router_config["minimum_fraud_count_coverage"]
-                ),
-                minimum_block_precision=float(
-                    router_config["minimum_block_precision"]
-                ),
+                minimum_fraud_count_coverage=float(router_config["minimum_fraud_count_coverage"]),
+                minimum_block_precision=float(router_config["minimum_block_precision"]),
                 burst_count_1h=int(router_config["burst_count_1h"]),
                 high_amount=float(router_config["high_amount"]),
             )
@@ -475,19 +591,15 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             "policy": asdict(candidate_router.policy),
             "review_rate": candidate_router.review_rate,
             "upstream_block_rate": candidate_router.upstream_block_rate,
-            "fraud_value_coverage": (
-                candidate_router.fraud_value_covered_by_block_or_review
+            "fraud_value_coverage": (candidate_router.fraud_value_covered_by_block_or_review),
+            "fraud_count_coverage": (candidate_router.fraud_count_covered_by_block_or_review),
+            "fraud_allowed_rows": int(
+                (
+                    candidate_router.policy.apply(validation_candidate).eq("allow")
+                    & validation_candidate["is_fraud"].eq(1)
+                ).sum()
             ),
-            "fraud_count_coverage": (
-                candidate_router.fraud_count_covered_by_block_or_review
-            ),
-            "fraud_allowed_rows": int((
-                candidate_router.policy.apply(validation_candidate).eq("allow")
-                & validation_candidate["is_fraud"].eq(1)
-            ).sum()),
-            "legitimate_value_block_rate": (
-                candidate_router.legitimate_value_block_rate
-            ),
+            "legitimate_value_block_rate": (candidate_router.legitimate_value_block_rate),
             "block_precision": candidate_router.block_precision,
             "block_threshold_candidates": block_candidates,
             "review_lower_candidates": review_candidates,
@@ -508,9 +620,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
                 "fraud_allowed_rows": int(period_allowed.sum()),
                 "review_rate": float(candidate_actions.loc[period_mask].eq("review").mean()),
             }
-        candidate_routing[candidate_name]["worst_period_fraud_coverage"] = min(
-            period_coverages
-        )
+        candidate_routing[candidate_name]["worst_period_fraud_coverage"] = min(period_coverages)
         objective = (
             candidate_router.fraud_count_covered_by_block_or_review,
             min(period_coverages),
@@ -571,9 +681,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
     )
     review_predictions["route_action"] = router.apply(review_predictions)
     predictions = review_predictions.loc[review_predictions["split"] == "test"].copy()
-    validation_routed = review_predictions.loc[
-        review_predictions["split"] == "validation"
-    ].copy()
+    validation_routed = review_predictions.loc[review_predictions["split"] == "validation"].copy()
 
     artifacts = Path(args.artifacts_dir)
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -613,9 +721,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             "block_threshold_candidates": candidate_routing[selected_model][
                 "block_threshold_candidates"
             ],
-            "review_lower_candidates": candidate_routing[selected_model][
-                "review_lower_candidates"
-            ],
+            "review_lower_candidates": candidate_routing[selected_model]["review_lower_candidates"],
         },
     }
     (artifacts / "router_policy.json").write_text(
@@ -637,9 +743,7 @@ def command_train_baseline(args: argparse.Namespace) -> None:
             ).sum()
         ),
     }
-    (artifacts / "metrics.json").write_text(
-        json.dumps(results, indent=2), encoding="utf-8"
-    )
+    (artifacts / "metrics.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     artifact_manifest = {
         "model_sha256": _sha256(model_path),
         "feature_columns": selected_feature_columns.all,
@@ -681,9 +785,7 @@ def _prompt_builder_from_config(
             include_calibration_examples=bool(
                 component_values.get("include_calibration_examples", True)
             ),
-            include_upstream_context=bool(
-                component_values.get("include_upstream_context", False)
-            ),
+            include_upstream_context=bool(component_values.get("include_upstream_context", False)),
         ),
     )
 
@@ -701,7 +803,8 @@ def command_build_prompts(args: argparse.Namespace) -> None:
 
     available = set(pq.ParquetFile(args.data).schema.names)
     prompt_columns = [
-        column for column in (*CANONICAL_COLUMNS, "payment_method", "destination_id", "device_id")
+        column
+        for column in (*CANONICAL_COLUMNS, "payment_method", "destination_id", "device_id")
         if column in available
     ]
     last_event_time = pd.to_datetime(predictions["event_time"], utc=True).max()
@@ -723,9 +826,11 @@ def command_build_prompts(args: argparse.Namespace) -> None:
         )
         if training_label_time.isna().any():
             raise ValueError("Some training prompt IDs are missing label availability times")
-        matured_ids = set(predictions.loc[training_rows].loc[
-            training_label_time.le(validation_start), "transaction_id"
-        ])
+        matured_ids = set(
+            predictions.loc[training_rows].loc[
+                training_label_time.le(validation_start), "transaction_id"
+            ]
+        )
         predictions = predictions.loc[
             ~training_rows | predictions["transaction_id"].isin(matured_ids)
         ].copy()
@@ -733,15 +838,9 @@ def command_build_prompts(args: argparse.Namespace) -> None:
     prompt_config = config["prompt"]
     if args.prompt_variant_name:
         if not args.prompt_variants:
-            raise ValueError(
-                "--prompt-variants is required with --prompt-variant-name"
-            )
-        variants = load_prompt_variants(
-            args.prompt_variants, project_root=project_root
-        )
-        selected = [
-            variant for variant in variants if variant.name == args.prompt_variant_name
-        ]
+            raise ValueError("--prompt-variants is required with --prompt-variant-name")
+        variants = load_prompt_variants(args.prompt_variants, project_root=project_root)
+        selected = [variant for variant in variants if variant.name == args.prompt_variant_name]
         if len(selected) != 1:
             names = ", ".join(variant.name for variant in variants)
             raise ValueError(
@@ -920,11 +1019,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     canonicalize.set_defaults(func=command_canonicalize)
 
+    canonicalize_baf = commands.add_parser(
+        "canonicalize-baf",
+        help="Validate Feedzai BAF Base and create the application contract",
+    )
+    canonicalize_baf.add_argument("--input", required=True)
+    canonicalize_baf.add_argument("--output", required=True)
+    canonicalize_baf.set_defaults(func=command_canonicalize_baf)
+
     baseline = commands.add_parser("train-baseline", help="Train the traditional fraud baseline")
     baseline.add_argument("--config", required=True)
     baseline.add_argument("--data", required=True)
     baseline.add_argument("--artifacts-dir", required=True)
     baseline.set_defaults(func=command_train_baseline)
+
+    baf_upstream = commands.add_parser(
+        "train-baf-upstream",
+        help="Train the calibrated BAF LightGBM and low-confidence router",
+    )
+    baf_upstream.add_argument("--config", required=True)
+    baf_upstream.add_argument("--data", required=True)
+    baf_upstream.add_argument("--artifacts-dir", required=True)
+    baf_upstream.set_defaults(func=command_train_baf_upstream)
 
     prompts = commands.add_parser("build-prompts", help="Render prompts for routed transactions")
     prompts.add_argument("--config", required=True)
@@ -947,6 +1063,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Test must be rendered only after the experiment is frozen",
     )
     prompts.set_defaults(func=command_build_prompts)
+
+    baf_prompts = commands.add_parser(
+        "build-baf-prompts",
+        help="Render the fixed BAF application-review prompt contract",
+    )
+    baf_prompts.add_argument("--config", required=True)
+    baf_prompts.add_argument("--data", required=True)
+    baf_prompts.add_argument("--predictions", required=True)
+    baf_prompts.add_argument("--output", required=True)
+    baf_prompts.add_argument(
+        "--splits",
+        nargs="+",
+        default=["train_oof", "validation"],
+        choices=["train_oof", "validation", "test"],
+    )
+    baf_prompts.set_defaults(func=command_build_baf_prompts)
 
     prompt_variants = commands.add_parser(
         "build-prompt-variants",
@@ -982,9 +1114,7 @@ def build_parser() -> argparse.ArgumentParser:
     prompt_calibration.add_argument("--seed-calibration", required=True)
     prompt_calibration.add_argument("--output", required=True)
     prompt_calibration.add_argument("--manifest", required=True)
-    prompt_calibration.add_argument(
-        "--prompt-version", default="onramp-context-v3"
-    )
+    prompt_calibration.add_argument("--prompt-version", default="onramp-context-v3")
     prompt_calibration.add_argument("--target-input-tokens", type=int, default=7000)
     prompt_calibration.set_defaults(func=command_build_prompt_calibration)
 
@@ -1030,6 +1160,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     score.set_defaults(func=command_score_benchmark)
 
+    baf_score = commands.add_parser(
+        "score-baf-reviewers",
+        help="Score Base/SFT/GRPO reviewer outputs on the BAF policy",
+    )
+    baf_score.add_argument("--data", required=True)
+    baf_score.add_argument("--predictions", required=True)
+    baf_score.add_argument("--split", choices=["validation", "test"], required=True)
+    baf_score.add_argument(
+        "--system",
+        action="append",
+        required=True,
+        metavar="NAME=PARQUET",
+    )
+    baf_score.add_argument("--block-at-or-above", type=int, default=5)
+    baf_score.add_argument("--invalid-fallback", choices=["allow", "block"], default="allow")
+    baf_score.add_argument("--output", required=True)
+    baf_score.set_defaults(func=command_score_baf_reviewers)
+
     freeze_upstream = commands.add_parser(
         "freeze-upstream-bundle",
         help="Package a frozen traditional fraud stack for the Agent-first track",
@@ -1072,4 +1220,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

@@ -1,7 +1,25 @@
-# Production Fraud Detection: Traditional ML + Qwen3.5-9B
+# Fraud Review Research: Traditional ML + Qwen
 
-This repository is a guided, production-shaped reproduction of the public
-architecture in Coinbase's three-part fraud-agent series. The default path starts
+## Current main experiment — BAF account-opening review
+
+The current research track uses Feedzai BAF Base to test a calibrated LightGBM
+followed by selective Qwen3.5-4B review of the 10% lowest-confidence applications.
+It compares the frozen base reviewer with independent QLoRA SFT and QLoRA GRPO
+under one fixed prompt and a deterministic level-5 rejection policy.
+
+Start with the [BAF experiment contract](docs/baf-application-review-experiment.md)
+and run the six notebooks in [`notebooks/baf`](notebooks/baf). This is an original
+bank-account-application experiment inspired by a general staged-review pattern;
+it is not presented as a Coinbase reproduction.
+
+The older transaction-review course remains below as a separate legacy/reference
+track. Its Qwen3.5-9B, contextual history, DPO, and SkyRL choices do not define the
+BAF main experiment.
+
+## Legacy/reference transaction-review track
+
+This separate track is a guided, production-shaped reproduction of the public
+architecture in Coinbase's three-part fraud-agent series. Its path starts
 from a frozen traditional fraud stack and concentrates on deterministic review
 routing, structured context, prompt engineering, a Qwen3.5-9B reviewer,
 SFT/DPO comparisons, RLVR/GRPO when prompt-only quality is insufficient, frozen
@@ -459,6 +477,7 @@ docs/benchmark-protocol.md     Cohort, systems, metric dictionary, and valid-res
 docs/guidebook.md              Draft-to-production course and gates
 docs/data-contract.md          Point-in-time transaction and label contract
 docs/evaluation-protocol.md    Frozen comparisons, uncertainty, business metrics
+docs/qwen4b-prompt-engineering-retrospective.md  V0-V3 history, failures, fixes, and interview review notes
 loadtest/                      Concurrent production-path latency test
 notebooks/                     Agent-first Colab control plane, in execution order
 notebooks/optional/            Data preparation and traditional-model foundation track

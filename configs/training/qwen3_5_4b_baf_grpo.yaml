@@ -1,0 +1,31 @@
+experiment:
+  name: qwen3.5-4b-baf-grpo
+  model_id: Qwen/Qwen3.5-4B
+  model_revision: SET_IMMUTABLE_HF_REVISION
+  initialization: frozen_base_model
+  prompt_version: baf-application-review-v1
+  framework: trl_grpo_qlora
+
+project_choices:
+  seed: 2026
+  precision: fp16
+  max_prompt_length: 2048
+  max_completion_length: 8
+  rollouts_per_prompt: 4
+  learning_rate: 0.000001
+  epochs: 1
+  lora_rank: 16
+  lora_alpha: 32
+  lora_target_modules: all-linear
+  block_at_or_above: 5
+  correct_reward: 1.0
+  false_negative_reward: -1.0
+  false_positive_reward: -4.0
+  invalid_format_reward: -5.0
+  class_balance: balanced_prompt_sampling
+
+hardware:
+  smoke_test: L4
+  final_preferred: L4
+  escalate_to: A100
+  escalation_condition: out_of_memory_or_higher_projected_total_cost

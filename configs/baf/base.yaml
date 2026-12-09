@@ -1,0 +1,42 @@
+seed: 2026
+
+dataset:
+  config_path: configs/datasets/baf_base.yaml
+  canonical_path: data/canonical/baf-base-v1.parquet
+
+upstream:
+  model: lightgbm
+  random_state: 2026
+  max_iter: 300
+  learning_rate: 0.03
+  max_leaf_nodes: 31
+  l2_regularization: 1.0
+  n_jobs: -1
+
+router:
+  target_review_rate: 0.10
+  maximum_legitimate_decline_rate: 0.01
+  confidence_distance: logit_margin
+
+prompt:
+  version: baf-application-review-v1
+  target_input_tokens: 2048
+  few_shot_examples: false
+  raw_history: false
+  block_at_or_above: 5
+  invalid_fallback: allow
+
+inference:
+  model_id: Qwen/Qwen3.5-4B
+  max_prompt_length: 2048
+  max_new_tokens: 8
+  load_in_4bit: true
+  quantization_type: nf4
+  double_quantization: true
+  compute_dtype: float16
+  checkpoint_every: 100
+
+promotion_gate:
+  maximum_legitimate_application_decline_rate: 0.01
+  minimum_parse_success_rate: 0.995
+  primary_metric: recall

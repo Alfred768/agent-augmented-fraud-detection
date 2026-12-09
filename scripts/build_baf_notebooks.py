@@ -1,0 +1,779 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from textwrap import dedent
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT_DIR = ROOT / "notebooks" / "baf"
+
+
+def markdown(source: str) -> dict[str, Any]:
+    return {
+        "cell_type": "markdown",
+        "metadata": {},
+        "source": dedent(source).strip().splitlines(keepends=True),
+    }
+
+
+def code(source: str) -> dict[str, Any]:
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {},
+        "outputs": [],
+        "source": dedent(source).strip().splitlines(keepends=True),
+    }
+
+
+def notebook(cells: list[dict[str, Any]], *, accelerator: str | None = None) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+        "language_info": {"name": "python", "version": "3"},
+    }
+    if accelerator:
+        metadata["accelerator"] = accelerator
+        metadata["colab"] = {"gpuType": accelerator}
+    return {
+        "cells": cells,
+        "metadata": metadata,
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+
+
+BOOTSTRAP = r"""
+from google.colab import drive
+drive.mount('/content/drive')
+
+import importlib
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_URL = 'https://github.com/Alfred768/agent-augmented-fraud-detection.git'
+PROJECT_ROOT = Path('/content/agent-augmented-fraud-detection')
+DRIVE_ROOT = Path('/content/drive/MyDrive/fraud-detection-reproduction')
+BAF_ROOT = DRIVE_ROOT / 'baf'
+
+if (PROJECT_ROOT / '.git').exists():
+    subprocess.run(['git', '-C', str(PROJECT_ROOT), 'pull', '--ff-only'], check=True)
+elif PROJECT_ROOT.exists():
+    raise RuntimeError(f'{PROJECT_ROOT} exists but is not a Git repository')
+else:
+    subprocess.run(['git', 'clone', REPO_URL, str(PROJECT_ROOT)], check=True)
+
+subprocess.run(
+    [sys.executable, '-m', 'pip', 'install', f'{PROJECT_ROOT}{INSTALL_EXTRA}'],
+    check=True,
+)
+source_root = str(PROJECT_ROOT / 'src')
+if source_root not in sys.path:
+    sys.path.insert(0, source_root)
+importlib.invalidate_caches()
+
+for relative in ['data/raw', 'data/canonical', 'upstream', 'prompts', 'base',
+                 'sft', 'grpo', 'reports', 'manifests']:
+    (BAF_ROOT / relative).mkdir(parents=True, exist_ok=True)
+
+GIT_COMMIT = subprocess.check_output(
+    ['git', '-C', str(PROJECT_ROOT), 'rev-parse', 'HEAD'], text=True
+).strip()
+print('Commit:', GIT_COMMIT)
+print('Persistent BAF workspace:', BAF_ROOT)
+"""
+
+
+def bootstrap(extra: str) -> dict[str, Any]:
+    return code(f"INSTALL_EXTRA = {extra!r}\n" + BOOTSTRAP)
+
+
+def write_notebook(name: str, value: dict[str, Any]) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUTPUT_DIR / name
+    path.write_text(json.dumps(value, indent=1) + "\n", encoding="utf-8")
+    print(path.relative_to(ROOT))
+
+
+def build_prepare() -> dict[str, Any]:
+    return notebook(
+        [
+            markdown(
+                """
+                # BAF 01 — Prepare Feedzai BAF Base
+
+                **Outcome:** a validated canonical Parquet with one immutable `application_id`,
+                temporal month, label, and all 29 non-constant decision fields. Use a CPU runtime.
+
+                This is the sole main dataset. It is an application-fraud task, not a transaction
+                history task. `fraud_bool`, `month`, and constant `device_fraud_count` are never
+                model-visible evidence.
+                """
+            ),
+            markdown(
+                """
+                ## Fresh-runtime rule
+
+                Every notebook is independently runnable. After Colab releases variables, start at
+                the first setup cell of the notebook you want to run. Durable artifacts live under
+                `MyDrive/fraud-detection-reproduction/baf`; Python variables do not.
+                """
+            ),
+            bootstrap("[dev,data]"),
+            code(
+                """
+                import json
+                import subprocess
+                import sys
+                from pathlib import Path
+
+                RAW = BAF_ROOT / 'data/raw/Base.csv'
+                CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
+
+                # Download once. If Kaggle authentication is unavailable, manually place Base.csv
+                # at RAW and rerun from this cell.
+                if not RAW.exists():
+                    archive_dir = RAW.parent
+                    subprocess.run(
+                        [sys.executable, '-m', 'kaggle', 'datasets', 'download',
+                         '-d', 'sgpjesus/bank-account-fraud-dataset-neurips-2022',
+                         '-p', str(archive_dir), '--unzip'],
+                        check=True,
+                    )
+                    candidates = list(archive_dir.rglob('Base.csv'))
+                    if len(candidates) != 1:
+                        raise FileNotFoundError(
+                            f'Expected one Base.csv under {archive_dir}; found {candidates}'
+                        )
+                    if candidates[0] != RAW:
+                        candidates[0].replace(RAW)
+
+                subprocess.run(
+                    [sys.executable, '-m', 'fraud_detection.cli', 'canonicalize-baf',
+                     '--input', str(RAW), '--output', str(CANONICAL)],
+                    cwd=PROJECT_ROOT, check=True,
+                )
+                print('Canonical:', CANONICAL)
+                """
+            ),
+            code(
+                """
+                import pandas as pd
+                from fraud_detection.baf.data import baf_feature_schema, baf_report
+
+                applications = pd.read_parquet(CANONICAL)
+                report = baf_report(applications)
+                print(report)
+                print(json.dumps(baf_feature_schema(), indent=2))
+                display(applications.head())
+                assert report.rows == 1_000_000
+                assert report.first_month == 0 and report.last_month == 7
+                assert report.columns == 32  # id + month + label + 29 decision fields
+                """
+            ),
+            markdown(
+                """
+                **Stop gate:** do not continue unless row count, months, both classes, finite numeric
+                fields, non-null categorical fields, and constant-zero exclusion all pass.
+
+                **Next:** run `02_upstream_and_router.ipynb`. No GPU is needed yet.
+                """
+            ),
+        ]
+    )
+
+
+def build_upstream() -> dict[str, Any]:
+    return notebook(
+        [
+            markdown(
+                """
+                # BAF 02 — Calibrated LightGBM and 10% uncertainty router
+
+                **Outcome:** a traditional LightGBM, calibrated probabilities, forward OOF scores,
+                a validation-selected decision threshold, and an exactly defined low-confidence
+                review cohort. Use CPU; a GPU does not reduce the main cost meaningfully here.
+
+                Temporal protocol: forward OOF months 2–5; final fit months 0–4; calibration month 5;
+                validation/router selection month 6; sealed test month 7.
+                """
+            ),
+            bootstrap("[dev]"),
+            code(
+                """
+                import json
+                import subprocess
+                import sys
+
+                CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
+                ARTIFACTS = BAF_ROOT / 'upstream'
+                CONFIG = PROJECT_ROOT / 'configs/baf/base.yaml'
+                assert CANONICAL.exists(), 'Run BAF notebook 01 first.'
+
+                subprocess.run(
+                    [sys.executable, '-m', 'fraud_detection.cli', 'train-baf-upstream',
+                     '--config', str(CONFIG), '--data', str(CANONICAL),
+                     '--artifacts-dir', str(ARTIFACTS)],
+                    cwd=PROJECT_ROOT, check=True,
+                )
+                report = json.loads((ARTIFACTS / 'metrics.json').read_text())
+                print(json.dumps(report['validation_routing'], indent=2))
+                """
+            ),
+            code(
+                """
+                import pandas as pd
+                from sklearn.metrics import average_precision_score, roc_auc_score
+
+                applications = pd.read_parquet(CANONICAL, columns=['application_id', 'is_fraud'])
+                predictions = pd.read_parquet(ARTIFACTS / 'review_predictions.parquet')
+                validation = predictions.loc[predictions.split.eq('validation')].merge(
+                    applications, on='application_id', validate='one_to_one'
+                )
+                display(validation.route_action.value_counts(normalize=True).rename('share'))
+                print('Validation ROC-AUC:', roc_auc_score(validation.is_fraud,
+                                                           validation.upstream_score))
+                print('Validation AP:', average_precision_score(validation.is_fraud,
+                                                                validation.upstream_score))
+                assert 0.08 <= validation.route_action.eq('review').mean() <= 0.12
+                assert report['validation_routing']['upstream_legitimate_decline_rate'] <= 0.01
+                assert not predictions.loc[predictions.split.eq('test')].empty
+                """
+            ),
+            markdown(
+                """
+                `review` means low logit-margin confidence around the calibrated decision threshold;
+                it is not a random 10% sample. Test labels were not used to fit the model, calibrator,
+                threshold, or margin.
+
+                **Next:** attach a T4 and run `03_fixed_prompt_and_base.ipynb`.
+                """
+            ),
+        ]
+    )
+
+
+def build_base() -> dict[str, Any]:
+    return notebook(
+        [
+            markdown(
+                """
+                # BAF 03 — Freeze the prompt and run the 4B base reviewer
+
+                **Outcome:** one hashed `baf-application-review-v1` prompt dataset and a full
+                natural-prevalence validation inference from frozen Qwen3.5-4B weights.
+
+                Use a T4. The model loads in 4-bit NF4 with FP16 compute. This notebook does not
+                change weights and does not render or score test.
+                """
+            ),
+            bootstrap("[dev,llm]"),
+            code(
+                """
+                import json
+                import subprocess
+                import sys
+                import torch
+                from huggingface_hub import model_info
+
+                assert torch.cuda.is_available(), 'Select a Colab GPU runtime.'
+                print(torch.cuda.get_device_name(0))
+
+                CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
+                PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
+                PROMPTS = BAF_ROOT / 'prompts/review_prompts.jsonl'
+                CONFIG = PROJECT_ROOT / 'configs/baf/base.yaml'
+                MODEL_ID = 'Qwen/Qwen3.5-4B'
+                MODEL_REVISION = model_info(MODEL_ID).sha
+                (BAF_ROOT / 'manifests/model_revision.json').write_text(json.dumps({
+                    'model_id': MODEL_ID, 'revision': MODEL_REVISION,
+                    'repository_commit': GIT_COMMIT,
+                }, indent=2))
+                print('Pinned model:', MODEL_ID, MODEL_REVISION)
+
+                subprocess.run(
+                    [sys.executable, '-m', 'fraud_detection.cli', 'build-baf-prompts',
+                     '--config', str(CONFIG), '--data', str(CANONICAL),
+                     '--predictions', str(PREDICTIONS), '--output', str(PROMPTS),
+                     '--splits', 'train_oof', 'validation'],
+                    cwd=PROJECT_ROOT, check=True,
+                )
+                """
+            ),
+            code(
+                """
+                import pandas as pd
+
+                records = [json.loads(line) for line in PROMPTS.read_text().splitlines() if line]
+                prompt_frame = pd.DataFrame(records)
+                assert set(prompt_frame.split) == {'train_oof', 'validation'}
+                assert prompt_frame.template_sha256.nunique() == 1
+                assert prompt_frame.schema_sha256.nunique() == 1
+                assert prompt_frame.approximate_tokens.max() <= 2048
+                sample = records[0]
+                print(sample['messages'][0]['content'])
+                print(json.dumps(json.loads(sample['messages'][1]['content']), indent=2))
+                display(prompt_frame.groupby('split').agg(rows=('application_id', 'size'),
+                                                         fraud_rate=('ground_truth', 'mean')))
+                """
+            ),
+            code(
+                """
+                BASE_OUTPUT = BAF_ROOT / 'base/validation.parquet'
+                subprocess.run(
+                    [sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
+                     '--model', MODEL_ID, '--revision', MODEL_REVISION,
+                     '--prompts', str(PROMPTS), '--split', 'validation',
+                     '--output', str(BASE_OUTPUT), '--id-field', 'application_id',
+                     '--max-prompt-length', '2048', '--max-new-tokens', '8',
+                     '--load-in-4bit', '--bnb-4bit-use-double-quant',
+                     '--language-model-only'],
+                    cwd=PROJECT_ROOT, check=True,
+                )
+                """
+            ),
+            code(
+                """
+                REPORT = BAF_ROOT / 'reports/validation_base.json'
+                subprocess.run(
+                    [sys.executable, '-m', 'fraud_detection.cli', 'score-baf-reviewers',
+                     '--data', str(CANONICAL), '--predictions', str(PREDICTIONS),
+                     '--split', 'validation', '--system', f'base={BASE_OUTPUT}',
+                     '--output', str(REPORT)],
+                    cwd=PROJECT_ROOT, check=True,
+                )
+                base_report = json.loads(REPORT.read_text())['base']
+                print(json.dumps(base_report, indent=2))
+                assert base_report['reviewer']['parse_success_rate'] >= 0.995
+                """
+            ),
+            markdown(
+                """
+                A failure of the ≤1% legitimate-application-decline gate is a measured base-model
+                result, not a reason to alter the prompt after seeing validation. The prompt is now
+                fixed; later prompt ablations belong to a separate experiment.
+
+                **Next:** run `04_sft.ipynb` on L4 if available (T4 is supported but slower).
+                """
+            ),
+        ],
+        accelerator="T4",
+    )
+
+
+def build_sft() -> dict[str, Any]:
+    return notebook(
+        [
+            markdown(
+                """
+                # BAF 04 — QLoRA supervised fine-tuning
+
+                **Outcome:** an SFT LoRA adapter trained only on balanced `train_oof` review rows,
+                followed by inference on the untouched natural-prevalence validation review cohort.
+
+                L4 is preferred for time/cost; T4 is supported with 4-bit NF4, batch size 1, and
+                gradient accumulation. The fixed prompt is unchanged.
+                """
+            ),
+            bootstrap("[dev,llm]"),
+            code(
+                """
+                import json
+                import subprocess
+                import sys
+                import torch
+                import pandas as pd
+                from datasets import Dataset
+                from peft import LoraConfig
+                from transformers import AutoModelForMultimodalLM, AutoProcessor, BitsAndBytesConfig
+                from trl import SFTConfig, SFTTrainer
+
+                assert torch.cuda.is_available(), 'Select a GPU runtime.'
+                print(torch.cuda.get_device_name(0))
+                PROMPTS = BAF_ROOT / 'prompts/review_prompts.jsonl'
+                MODEL_MANIFEST = json.loads(
+                    (BAF_ROOT / 'manifests/model_revision.json').read_text()
+                )
+                MODEL_ID = MODEL_MANIFEST['model_id']
+                MODEL_REVISION = MODEL_MANIFEST['revision']
+                SFT_DIR = BAF_ROOT / 'sft'
+                ADAPTER = SFT_DIR / 'adapter'
+                assert PROMPTS.exists(), 'Run BAF notebook 03 first.'
+                """
+            ),
+            code(
+                """
+                frame = pd.DataFrame([
+                    json.loads(line) for line in PROMPTS.read_text().splitlines() if line
+                ])
+                train = frame.loc[frame.split.eq('train_oof')].copy()
+                validation = frame.loc[frame.split.eq('validation')].copy()
+                minority = int(train.ground_truth.value_counts().min())
+                train = (pd.concat([
+                    group.sample(minority, random_state=2026)
+                    for _, group in train.groupby('ground_truth')
+                ], ignore_index=True).sample(frac=1, random_state=2026).reset_index(drop=True))
+
+                def sft_record(row):
+                    target = f"RISK_LEVEL: {5 if int(row.ground_truth) else 1}"
+                    return {
+                        'prompt': row.messages,
+                        'completion': [{'role': 'assistant', 'content': target}],
+                        'application_id': row.application_id,
+                    }
+
+                train_ds = Dataset.from_list([sft_record(r) for r in train.itertuples(index=False)])
+                validation_ds = Dataset.from_list([
+                    sft_record(r) for r in validation.itertuples(index=False)
+                ])
+                print(train_ds, validation_ds)
+                display(train.ground_truth.value_counts())
+                """
+            ),
+            code(
+                """
+                quantization = BitsAndBytesConfig(
+                    load_in_4bit=True, bnb_4bit_quant_type='nf4',
+                    bnb_4bit_compute_dtype=torch.float16,
+                    bnb_4bit_use_double_quant=True,
+                )
+                processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+                model = AutoModelForMultimodalLM.from_pretrained(
+                    MODEL_ID, revision=MODEL_REVISION, quantization_config=quantization,
+                    dtype=torch.float16, device_map='auto',
+                )
+                peft_config = LoraConfig(
+                    r=16, lora_alpha=32, lora_dropout=0.05, bias='none',
+                    task_type='CAUSAL_LM', target_modules='all-linear',
+                    exclude_modules=r'.*(visual|vision).*',
+                )
+                training_args = SFTConfig(
+                    output_dir=str(SFT_DIR / 'checkpoints'), num_train_epochs=2,
+                    learning_rate=2e-5, per_device_train_batch_size=1,
+                    gradient_accumulation_steps=32, per_device_eval_batch_size=1,
+                    eval_strategy='steps', eval_steps=50, save_strategy='steps',
+                    save_steps=50, save_total_limit=2, logging_steps=10,
+                    fp16=True, bf16=False, max_length=2048,
+                    completion_only_loss=True, report_to='none', seed=2026,
+                )
+                trainer = SFTTrainer(
+                    model=model, args=training_args, train_dataset=train_ds,
+                    eval_dataset=validation_ds, processing_class=processor,
+                    peft_config=peft_config,
+                )
+                trainer.train()
+                trainer.save_model(str(ADAPTER))
+                processor.save_pretrained(str(ADAPTER))
+                print('Saved adapter:', ADAPTER)
+                """
+            ),
+            code(
+                """
+                # Release training objects before deterministic adapter inference.
+                del trainer, model
+                import gc
+                gc.collect()
+                torch.cuda.empty_cache()
+
+                SFT_OUTPUT = SFT_DIR / 'validation.parquet'
+                subprocess.run(
+                    [sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
+                     '--model', MODEL_ID, '--revision', MODEL_REVISION,
+                     '--adapter', str(ADAPTER), '--prompts', str(PROMPTS),
+                     '--split', 'validation', '--output', str(SFT_OUTPUT),
+                     '--id-field', 'application_id', '--max-prompt-length', '2048',
+                     '--max-new-tokens', '8', '--load-in-4bit',
+                     '--bnb-4bit-use-double-quant', '--language-model-only'],
+                    cwd=PROJECT_ROOT, check=True,
+                )
+                """
+            ),
+            code(
+                """
+                CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
+                PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
+                BASE_OUTPUT = BAF_ROOT / 'base/validation.parquet'
+                REPORT = BAF_ROOT / 'reports/validation_base_sft.json'
+                subprocess.run(
+                    [sys.executable, '-m', 'fraud_detection.cli', 'score-baf-reviewers',
+                     '--data', str(CANONICAL), '--predictions', str(PREDICTIONS),
+                     '--split', 'validation', '--system', f'base={BASE_OUTPUT}',
+                     '--system', f'sft={SFT_OUTPUT}', '--output', str(REPORT)],
+                    cwd=PROJECT_ROOT, check=True,
+                )
+                comparison = json.loads(REPORT.read_text())
+                display(pd.DataFrame({name: value['combined_policy']
+                                      for name, value in comparison.items()}).T)
+                """
+            ),
+            markdown(
+                """
+                **Next:** run `05_grpo.ipynb`. SFT is not assumed to improve the policy; that is the
+                measured hypothesis. Keep the adapter even when it loses because it is part of the
+                declared comparison.
+                """
+            ),
+        ],
+        accelerator="L4",
+    )
+
+
+def build_grpo() -> dict[str, Any]:
+    return notebook(
+        [
+            markdown(
+                """
+                # BAF 05 — Outcome-reward GRPO
+
+                **Outcome:** a GRPO QLoRA adapter initialized independently from the same frozen base
+                model as SFT, optimized for exact risk-level output and asymmetric policy cost.
+                Level 5 blocks; levels 1–4 allow.
+
+                First run a bounded L4 smoke test. Run the full job on L4 unless it OOMs or measured
+                throughput shows A100 has lower projected total cost. The independent initialization
+                keeps Base→SFT and Base→GRPO comparisons interpretable and avoids stacking effects.
+                """
+            ),
+            bootstrap("[dev,llm]"),
+            code(
+                """
+                import json
+                import torch
+                import pandas as pd
+                from datasets import Dataset
+                from peft import LoraConfig
+                from transformers import AutoProcessor, BitsAndBytesConfig
+                from trl import GRPOConfig, GRPOTrainer
+
+                from fraud_detection.baf.rewards import baf_outcome_rewards
+
+                assert torch.cuda.is_available(), 'Select an L4 or A100 runtime.'
+                print(torch.cuda.get_device_name(0))
+                PROMPTS = BAF_ROOT / 'prompts/review_prompts.jsonl'
+                MODEL_MANIFEST = json.loads(
+                    (BAF_ROOT / 'manifests/model_revision.json').read_text()
+                )
+                MODEL_ID = MODEL_MANIFEST['model_id']
+                MODEL_REVISION = MODEL_MANIFEST['revision']
+                GRPO_DIR = BAF_ROOT / 'grpo'
+                ADAPTER = GRPO_DIR / 'adapter'
+                assert PROMPTS.exists(), 'Run BAF notebook 03 first.'
+
+                frame = pd.DataFrame([
+                    json.loads(line) for line in PROMPTS.read_text().splitlines() if line
+                ])
+                train = frame.loc[frame.split.eq('train_oof')].copy()
+                minority = int(train.ground_truth.value_counts().min())
+                train = (pd.concat([
+                    group.sample(minority, random_state=2026)
+                    for _, group in train.groupby('ground_truth')
+                ], ignore_index=True).sample(frac=1, random_state=2026).reset_index(drop=True))
+                train_ds = Dataset.from_list([
+                    {'prompt': row.messages, 'ground_truth': int(row.ground_truth),
+                     'application_id': row.application_id}
+                    for row in train.itertuples(index=False)
+                ])
+                print(train_ds)
+                display(train.ground_truth.value_counts())
+                """
+            ),
+            code(
+                """
+                quantization = BitsAndBytesConfig(
+                    load_in_4bit=True, bnb_4bit_quant_type='nf4',
+                    bnb_4bit_compute_dtype=torch.float16,
+                    bnb_4bit_use_double_quant=True,
+                )
+                peft_config = LoraConfig(
+                    r=16, lora_alpha=32, lora_dropout=0.05, bias='none',
+                    task_type='CAUSAL_LM', target_modules='all-linear',
+                    exclude_modules=r'.*(visual|vision).*',
+                )
+                processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+
+                # First set MAX_STEPS=2. After the smoke test succeeds, set it to -1 and rerun
+                # this cell plus the training cell for the declared one-epoch experiment.
+                MAX_STEPS = 2
+                args = GRPOConfig(
+                    output_dir=str(GRPO_DIR / 'checkpoints'), learning_rate=1e-6,
+                    num_train_epochs=1, max_steps=MAX_STEPS,
+                    per_device_train_batch_size=1, gradient_accumulation_steps=16,
+                    num_generations=4, max_prompt_length=2048, max_completion_length=8,
+                    fp16=True, bf16=False, gradient_checkpointing=True,
+                    logging_steps=1, save_steps=25, save_total_limit=2,
+                    report_to='none', seed=2026, remove_unused_columns=False,
+                    model_init_kwargs={'revision': MODEL_REVISION, 'dtype': torch.float16},
+                )
+                trainer = GRPOTrainer(
+                    model=MODEL_ID, reward_funcs=baf_outcome_rewards, args=args,
+                    train_dataset=train_ds, processing_class=processor,
+                    quantization_config=quantization, peft_config=peft_config,
+                )
+                print('MAX_STEPS:', MAX_STEPS)
+                """
+            ),
+            markdown(
+                """
+                The smoke run is diagnostic only. A publishable adapter requires `MAX_STEPS=-1` and
+                the complete balanced train-OOF dataset. L4 is tried first; move the identical run to
+                A100 only after an L4 OOM or a measured lower projected total cost.
+                """
+            ),
+            code(
+                """
+                trainer.train()
+                if MAX_STEPS != -1:
+                    print('Smoke run finished; no publishable adapter was written.')
+                else:
+                    trainer.save_model(str(ADAPTER))
+                    processor.save_pretrained(str(ADAPTER))
+                    print('Saved full-run adapter:', ADAPTER)
+                """
+            ),
+            code(
+                """
+                if MAX_STEPS == -1:
+                    import gc
+                    import subprocess
+                    import sys
+
+                    del trainer
+                    gc.collect()
+                    torch.cuda.empty_cache()
+
+                    GRPO_OUTPUT = GRPO_DIR / 'validation.parquet'
+                    subprocess.run(
+                        [sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
+                         '--model', MODEL_ID, '--revision', MODEL_REVISION,
+                         '--adapter', str(ADAPTER), '--prompts', str(PROMPTS),
+                         '--split', 'validation', '--output', str(GRPO_OUTPUT),
+                         '--id-field', 'application_id', '--max-prompt-length', '2048',
+                         '--max-new-tokens', '8', '--load-in-4bit',
+                         '--bnb-4bit-use-double-quant', '--language-model-only'],
+                        cwd=PROJECT_ROOT, check=True,
+                    )
+                else:
+                    print('Set MAX_STEPS=-1 and complete training before validation inference.')
+                """
+            ),
+            markdown(
+                """
+                **Next:** run `06_frozen_evaluation.ipynb`. Do not render month-7 test prompts until
+                Base, SFT, GRPO checkpoints, block threshold, and metrics are frozen.
+                """
+            ),
+        ],
+        accelerator="L4",
+    )
+
+
+def build_evaluation() -> dict[str, Any]:
+    return notebook(
+        [
+            markdown(
+                """
+                # BAF 06 — Frozen Base/SFT/GRPO comparison
+
+                **Outcome:** one validation scorecard and, only after freezing all choices, one
+                sealed month-7 test scorecard. Use the same GPU class and identical 4-bit inference
+                settings for all three systems; T4 is the cost-default.
+                """
+            ),
+            bootstrap("[dev,llm]"),
+            code(
+                """
+                import json
+                import subprocess
+                import sys
+                import pandas as pd
+
+                CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
+                PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
+                outputs = {
+                    'base': BAF_ROOT / 'base/validation.parquet',
+                    'sft': BAF_ROOT / 'sft/validation.parquet',
+                    'grpo': BAF_ROOT / 'grpo/validation.parquet',
+                }
+                for name, path in outputs.items():
+                    assert path.exists(), f'Missing {name}: {path}'
+
+                REPORT = BAF_ROOT / 'reports/validation_final.json'
+                command = [sys.executable, '-m', 'fraud_detection.cli',
+                           'score-baf-reviewers', '--data', str(CANONICAL),
+                           '--predictions', str(PREDICTIONS), '--split', 'validation']
+                for name, path in outputs.items():
+                    command += ['--system', f'{name}={path}']
+                command += ['--output', str(REPORT)]
+                subprocess.run(command, cwd=PROJECT_ROOT, check=True)
+                report = json.loads(REPORT.read_text())
+                rows = {
+                    'upstream_only': {
+                        **next(iter(report.values()))['upstream_only'],
+                        'review_rate': 0.0,
+                        'parse_success_rate': None,
+                        'reviewer_roc_auc': None,
+                        'reviewer_average_precision': None,
+                        'mean_prompt_tokens': None,
+                        'p95_latency_s': None,
+                    },
+                    **{
+                        name: {
+                            **value['combined_policy'],
+                            'review_rate': value['review_rate'],
+                            'parse_success_rate': value['reviewer']['parse_success_rate'],
+                            'reviewer_roc_auc': value['reviewer']['roc_auc'],
+                            'reviewer_average_precision': value['reviewer']['average_precision'],
+                            'mean_prompt_tokens': value['reviewer']['mean_prompt_tokens'],
+                            'p95_latency_s': value['reviewer']['p95_latency_s'],
+                        }
+                        for name, value in report.items()
+                    },
+                }
+                scorecard = pd.DataFrame(rows).T
+                display(scorecard)
+                scorecard.to_csv(BAF_ROOT / 'reports/validation_final.csv')
+                """
+            ),
+            code(
+                """
+                gates = pd.DataFrame({
+                    'parse_gate': scorecard.parse_success_rate >= 0.995,
+                    'decline_gate': scorecard.legitimate_application_decline_rate <= 0.01,
+                })
+                gates['passes'] = gates.all(axis=1)
+                display(gates)
+                print('Highest recall among passing systems:')
+                display(scorecard.loc[gates.passes].sort_values('recall', ascending=False).head(1))
+                """
+            ),
+            markdown(
+                """
+                ## One-time test opening
+
+                Before proceeding, save the selected checkpoint/adapter hash, repository commit,
+                model revision, prompt/template hashes, router policy, block threshold, and metric
+                definitions. Then render only test prompts, run each frozen system once, and invoke
+                `score-baf-reviewers --split test`. Do not tune after seeing month 7.
+
+                The main claim is bounded: adding a fixed Qwen reviewer to low-confidence LightGBM
+                account-opening decisions, and measuring the incremental effect of SFT and GRPO.
+                It is not a Coinbase reproduction claim.
+                """
+            ),
+        ],
+        accelerator="T4",
+    )
+
+
+def main() -> None:
+    write_notebook("01_prepare_baf.ipynb", build_prepare())
+    write_notebook("02_upstream_and_router.ipynb", build_upstream())
+    write_notebook("03_fixed_prompt_and_base.ipynb", build_base())
+    write_notebook("04_sft.ipynb", build_sft())
+    write_notebook("05_grpo.ipynb", build_grpo())
+    write_notebook("06_frozen_evaluation.ipynb", build_evaluation())
+
+
+if __name__ == "__main__":
+    main()
