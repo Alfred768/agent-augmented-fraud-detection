@@ -63,9 +63,10 @@ The deterministic action policy is:
 | one-time sealed evaluation | 7 |
 
 The LightGBM decision threshold maximizes fraud recall subject to at most 1%
-legitimate-application decline on the selection data. Ten percent of applications
-with the smallest absolute logit margin from that threshold are routed to review.
-The router is deterministic; it is not a random sample.
+legitimate-application decline on the selection data. Applications at or above that
+threshold are terminal blocks. The 10% immediately below the threshold by logit
+margin are routed to review; the remainder are allowed. The router is deterministic;
+it is not a random sample.
 
 `train_oof` review rows are the only fine-tuning rows. They are class-balanced for
 SFT and GRPO training. Validation and test preserve natural prevalence.

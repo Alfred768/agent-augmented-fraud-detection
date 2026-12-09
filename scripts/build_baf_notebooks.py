@@ -192,8 +192,9 @@ def build_upstream() -> dict[str, Any]:
                 # BAF 02 — Calibrated LightGBM and 10% uncertainty router
 
                 **Outcome:** a traditional LightGBM, calibrated probabilities, forward OOF scores,
-                a validation-selected decision threshold, and an exactly defined low-confidence
-                review cohort. Use CPU; a GPU does not reduce the main cost meaningfully here.
+                a validation-selected block threshold, and an exactly defined low-confidence
+                review cohort immediately below it. Use CPU; a GPU does not reduce the main cost
+                meaningfully here.
 
                 Temporal protocol: forward OOF months 2–5; final fit months 0–4; calibration month 5;
                 validation/router selection month 6; sealed test month 7.
@@ -237,14 +238,16 @@ def build_upstream() -> dict[str, Any]:
                 print('Validation AP:', average_precision_score(validation.is_fraud,
                                                                 validation.upstream_score))
                 assert 0.08 <= validation.route_action.eq('review').mean() <= 0.12
+                assert validation.route_action.eq('block').any()
                 assert report['validation_routing']['upstream_legitimate_decline_rate'] <= 0.01
                 assert not predictions.loc[predictions.split.eq('test')].empty
                 """
             ),
             markdown(
                 """
-                `review` means low logit-margin confidence around the calibrated decision threshold;
-                it is not a random 10% sample. Test labels were not used to fit the model, calibrator,
+                Scores at or above the calibrated threshold are terminal `block` decisions.
+                `review` is the approximately 10% immediately below that threshold by logit margin;
+                it is not a random sample. Test labels were not used to fit the model, calibrator,
                 threshold, or margin.
 
                 **Next:** attach a T4 and run `03_fixed_prompt_and_base.ipynb`.

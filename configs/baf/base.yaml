@@ -16,7 +16,7 @@ upstream:
 router:
   target_review_rate: 0.10
   maximum_legitimate_decline_rate: 0.01
-  confidence_distance: logit_margin
+  confidence_distance: one_sided_lower_logit_margin
 
 prompt:
   version: baf-application-review-v1

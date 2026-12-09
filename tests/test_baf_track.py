@@ -95,6 +95,9 @@ def test_baf_router_reviews_low_margin_cases_and_respects_review_budget() -> Non
     actions = router.apply(scores)
     assert actions.index.equals(scores.index)
     assert 0.08 <= actions.eq("review").mean() <= 0.12
+    assert actions.eq("block").any()
+    assert actions.loc[scores.ge(router.decision_threshold)].eq("block").all()
+    assert actions.loc[scores.lt(router.decision_threshold)].ne("block").all()
     assert actions.isin({"allow", "review", "block"}).all()
 
 

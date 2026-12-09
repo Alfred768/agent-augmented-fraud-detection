@@ -24,9 +24,10 @@ class BafUncertaintyRouter:
         values = np.asarray(scores, dtype=float)
         if not np.isfinite(values).all() or ((values < 0) | (values > 1)).any():
             raise ValueError("BAF upstream scores must be finite probabilities")
-        margins = np.abs(_logit(values) - _logit(np.asarray([self.decision_threshold]))[0])
-        reviewed = margins <= self.review_margin_cutoff
-        blocked = ~reviewed & (values >= self.decision_threshold)
+        threshold_logit = _logit(np.asarray([self.decision_threshold]))[0]
+        lower_margin = threshold_logit - _logit(values)
+        blocked = values >= self.decision_threshold
+        reviewed = ~blocked & (lower_margin <= self.review_margin_cutoff)
         actions = np.where(reviewed, "review", np.where(blocked, "block", "allow"))
         return pd.Series(actions, index=index, dtype="string").astype(str)
 
@@ -46,11 +47,12 @@ def select_baf_uncertainty_router(
     target_review_rate: float = 0.10,
     maximum_legitimate_decline_rate: float = 0.01,
 ) -> BafUncertaintyRouter:
-    """Select a count-based decision threshold and a fixed uncertainty band.
+    """Select a count-based block threshold and a one-sided review band.
 
     The threshold maximizes fraud recall subject to the legitimate-application decline
-    constraint. The review band is defined by logit distance so confidence remains meaningful
-    when the calibrated decision threshold is far below 0.5 in an imbalanced population.
+    constraint. Scores at or above it are terminal blocks. The review band contains the
+    target share immediately below that threshold, measured by logit distance. This preserves
+    high-confidence blocks while sending lower-confidence boundary cases to the reviewer.
     """
     y = np.asarray(labels, dtype=int)
     p = np.asarray(scores, dtype=float)
@@ -84,11 +86,17 @@ def select_baf_uncertainty_router(
         best_index = feasible[np.argmax(feasible_recall)]
         threshold = float(sorted_scores[best_index])
 
-    margins = np.abs(_logit(p) - _logit(np.asarray([threshold]))[0])
-    try:
-        margin_cutoff = float(np.quantile(margins, target_review_rate, method="higher"))
-    except TypeError:  # NumPy < 1.22 compatibility
-        margin_cutoff = float(np.quantile(margins, target_review_rate, interpolation="higher"))
+    below_threshold = p < threshold
+    lower_margins = _logit(np.asarray([threshold]))[0] - _logit(p[below_threshold])
+    target_review_rows = min(
+        int(np.ceil(target_review_rate * len(p))),
+        len(lower_margins),
+    )
+    if target_review_rows < 1:
+        raise ValueError("No rows remain below the BAF block threshold for review")
+    margin_cutoff = float(
+        np.partition(lower_margins, target_review_rows - 1)[target_review_rows - 1]
+    )
     return BafUncertaintyRouter(
         decision_threshold=threshold,
         review_margin_cutoff=margin_cutoff,
