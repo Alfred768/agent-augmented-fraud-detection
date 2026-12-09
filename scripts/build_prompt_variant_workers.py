@@ -5,9 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import nbformat as nbf
-
 from colab_bootstrap import COLAB_BOOTSTRAP
-
 
 ROOT = Path(__file__).resolve().parents[1]
 VARIANTS = (

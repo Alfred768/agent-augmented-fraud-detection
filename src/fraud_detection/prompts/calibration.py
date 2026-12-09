@@ -12,7 +12,6 @@ from fraud_detection.data import CANONICAL_COLUMNS
 from fraud_detection.prompts.render import render_review_prompts
 from fraud_detection.serving.prompt import FraudPromptBuilder, PromptComponents
 
-
 CALIBRATION_TARGETS = (
     (0, 0.15, 1, "low-score matured legitimate"),
     (0, 0.75, 2, "typical reviewed legitimate"),
@@ -184,7 +183,7 @@ def build_matured_calibration_examples(
         "source_split": "train_oof",
         "validation_start": validation_start.isoformat(),
         "maturity_rule": "label_available_time <= validation_start",
-        "eligible_rows": int(len(eligible)),
+        "eligible_rows": len(eligible),
         "example_count": len(examples),
         "maximum_history_events_per_example": maximum_history_events_per_example,
         "selection": selections,
