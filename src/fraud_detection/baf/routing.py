@@ -121,4 +121,6 @@ def baf_routing_report(
         "upstream_legitimate_decline_rate": float(actions[legitimate].eq("block").mean()),
         "fraud_review_coverage": float(actions[fraud].eq("review").mean()),
         "fraud_block_recall": float(actions[fraud].eq("block").mean()),
+        "fraud_block_or_review_coverage": float(actions[fraud].isin({"block", "review"}).mean()),
+        "fraud_allow_rate": float(actions[fraud].eq("allow").mean()),
     }

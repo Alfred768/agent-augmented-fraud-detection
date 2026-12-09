@@ -189,15 +189,20 @@ def build_upstream() -> dict[str, Any]:
         [
             markdown(
                 """
-                # BAF 02 — Calibrated LightGBM and 10% uncertainty router
+                # BAF 02 — Select a calibrated LightGBM and build the 10% router
 
-                **Outcome:** a traditional LightGBM, calibrated probabilities, forward OOF scores,
-                a validation-selected block threshold, and an exactly defined low-confidence
-                review cohort immediately below it. Use CPU; a GPU does not reduce the main cost
-                meaningfully here.
+                **Outcome:** a cost-controlled temporal search over traditional LightGBM candidates,
+                calibrated probabilities, forward OOF scores, a validation-selected block threshold,
+                and an exactly defined review cohort immediately below it. Use CPU; a GPU does not
+                reduce the main cost meaningfully here.
 
-                Temporal protocol: forward OOF months 2–5; final fit months 0–4; calibration month 5;
-                validation/router selection month 6; sealed test month 7.
+                Candidate selection uses only forward OOF months 2–5 and directly prioritizes fraud
+                coverage by `block` + `review`, then worst-month coverage, AP, and ROC-AUC. The final
+                fit uses months 0–4, calibration uses month 5, router selection uses month 6, and
+                month 7 remains sealed.
+
+                The upstream block policy may decline at most 0.5% of legitimate applications. The
+                remaining 0.5 percentage points of the final 1% gate are reserved for LLM review.
                 """
             ),
             bootstrap("[dev]"),
@@ -206,6 +211,8 @@ def build_upstream() -> dict[str, Any]:
                 import json
                 import subprocess
                 import sys
+
+                import pandas as pd
 
                 CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
                 ARTIFACTS = BAF_ROOT / 'upstream'
@@ -219,7 +226,29 @@ def build_upstream() -> dict[str, Any]:
                     cwd=PROJECT_ROOT, check=True,
                 )
                 report = json.loads((ARTIFACTS / 'metrics.json').read_text())
-                print(json.dumps(report['validation_routing'], indent=2))
+                candidate_table = pd.DataFrame([
+                    {
+                        'candidate': item['name'],
+                        'fraud_block_or_review_coverage': item['fraud_block_or_review_coverage'],
+                        'fraud_allow_rate': item['fraud_allow_rate'],
+                        'worst_month_fraud_coverage': item['worst_month_fraud_coverage'],
+                        'average_precision': item['average_precision'],
+                        'roc_auc': item['roc_auc'],
+                        'upstream_legitimate_decline_rate': (
+                            item['routing']['upstream_legitimate_decline_rate']
+                        ),
+                    }
+                    for item in report['candidate_selection']
+                ]).sort_values(
+                    ['fraud_block_or_review_coverage', 'worst_month_fraud_coverage',
+                     'average_precision', 'roc_auc'],
+                    ascending=False,
+                )
+                print('Selected candidate:', report['selected_upstream_config']['name'])
+                display(candidate_table.style.format('{:.4%}', subset=[
+                    'fraud_block_or_review_coverage', 'fraud_allow_rate',
+                    'worst_month_fraud_coverage', 'upstream_legitimate_decline_rate',
+                ]).format('{:.6f}', subset=['average_precision', 'roc_auc']))
                 """
             ),
             code(
@@ -233,13 +262,18 @@ def build_upstream() -> dict[str, Any]:
                     applications, on='application_id', validate='one_to_one'
                 )
                 display(validation.route_action.value_counts(normalize=True).rename('share'))
+                print(json.dumps(report['validation_routing'], indent=2))
                 print('Validation ROC-AUC:', roc_auc_score(validation.is_fraud,
                                                            validation.upstream_score))
                 print('Validation AP:', average_precision_score(validation.is_fraud,
                                                                 validation.upstream_score))
                 assert 0.08 <= validation.route_action.eq('review').mean() <= 0.12
                 assert validation.route_action.eq('block').any()
-                assert report['validation_routing']['upstream_legitimate_decline_rate'] <= 0.01
+                routing = report['validation_routing']
+                assert routing['upstream_legitimate_decline_rate'] <= 0.005
+                assert abs(
+                    routing['fraud_block_or_review_coverage'] + routing['fraud_allow_rate'] - 1.0
+                ) < 1e-9
                 assert not predictions.loc[predictions.split.eq('test')].empty
                 """
             ),
@@ -250,7 +284,12 @@ def build_upstream() -> dict[str, Any]:
                 it is not a random sample. Test labels were not used to fit the model, calibrator,
                 threshold, or margin.
 
-                **Next:** attach a T4 and run `03_fixed_prompt_and_base.ipynb`.
+                Do not continue merely because ROC-AUC looks acceptable. Inspect
+                `fraud_allow_rate`: it is the irrecoverable upstream false-negative share. Continue
+                to notebook 03 only after accepting that operating point.
+
+                **Next:** after accepting the router, attach a T4 and run
+                `03_fixed_prompt_and_base.ipynb`.
                 """
             ),
         ]

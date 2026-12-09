@@ -56,17 +56,25 @@ The deterministic action policy is:
 
 | Purpose | BAF month(s) |
 |---|---:|
-| forward OOF review training | 2–5 |
+| forward OOF model selection and review training | 2–5 |
 | final LightGBM fit | 0–4 |
 | probability calibration | 5 |
-| threshold/router selection and model selection | 6 |
+| threshold/router selection and validation | 6 |
 | one-time sealed evaluation | 7 |
 
-The LightGBM decision threshold maximizes fraud recall subject to at most 1%
+Five cost-controlled LightGBM candidates are compared on forward-chaining OOF
+predictions from months 2–5. Selection prioritizes fraud coverage by `block` +
+`review`, then worst-month fraud coverage, average precision, and ROC-AUC. This
+keeps month 6 available for selecting the final router and reporting validation
+behavior, while month 7 remains sealed. The candidate set contains unweighted
+models plus the previous balanced model as a reference.
+
+The LightGBM decision threshold maximizes fraud recall subject to at most 0.5%
 legitimate-application decline on the selection data. Applications at or above that
 threshold are terminal blocks. The 10% immediately below the threshold by logit
 margin are routed to review; the remainder are allowed. The router is deterministic;
-it is not a random sample.
+it is not a random sample. Reserving only 0.5% for upstream blocks leaves the LLM up
+to the remaining 0.5 percentage points under the final 1% decline gate.
 
 `train_oof` review rows are the only fine-tuning rows. They are class-balanced for
 SFT and GRPO training. Validation and test preserve natural prevalence.
@@ -94,8 +102,10 @@ Report on the complete population, not just reviewed rows:
 - exact parse success; and
 - prompt tokens and inference latency from the raw outputs.
 
-The promotion guardrails are legitimate application decline ≤1% and parse success
-≥99.5%. Among systems satisfying both, recall is the primary selection metric.
+The final promotion guardrails are legitimate application decline ≤1% and parse
+success ≥99.5%. The upstream router has its stricter 0.5% sub-budget; the LLM may
+consume only the remaining final-policy budget. Among systems satisfying both final
+guardrails, recall is the primary selection metric.
 A system that fails is still a valid experimental result; do not repair the prompt
 after observing validation without declaring a new experiment.
 

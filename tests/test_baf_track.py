@@ -106,7 +106,22 @@ def test_baf_upstream_creates_temporal_oof_validation_and_test_predictions() -> 
     canonical = canonicalize_baf(_raw_baf(160))
     result = train_baf_upstream(
         canonical,
-        model_config={"max_iter": 5, "n_jobs": 1, "random_state": 2026},
+        model_config={
+            "n_jobs": 1,
+            "random_state": 2026,
+            "candidates": [
+                {
+                    "name": "small_unweighted",
+                    "class_weight": None,
+                    "max_iter": 5,
+                },
+                {
+                    "name": "small_balanced",
+                    "class_weight": "balanced",
+                    "max_iter": 5,
+                },
+            ],
+        },
         router_config={
             "target_review_rate": 0.10,
             "maximum_legitimate_decline_rate": 0.10,
@@ -114,6 +129,14 @@ def test_baf_upstream_creates_temporal_oof_validation_and_test_predictions() -> 
     )
     assert set(result.predictions["split"]) == {"train_oof", "validation", "test"}
     assert result.predictions["route_action"].notna().all()
+    assert len(result.report["candidate_selection"]) == 2
+    assert result.report["selected_upstream_config"]["name"] in {
+        "small_unweighted",
+        "small_balanced",
+    }
+    assert result.report["validation_routing"]["fraud_block_or_review_coverage"] + result.report[
+        "validation_routing"
+    ]["fraud_allow_rate"] == pytest.approx(1.0)
     assert set(
         result.predictions.loc[result.predictions["split"].eq("train_oof"), "application_month"]
     ) == {2, 3, 4, 5}
