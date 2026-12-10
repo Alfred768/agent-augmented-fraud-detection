@@ -48,6 +48,7 @@ from google.colab import drive
 drive.mount('/content/drive')
 
 import importlib
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -70,10 +71,47 @@ subprocess.run(
     [sys.executable, '-m', 'pip', 'install', f'{PROJECT_ROOT}{INSTALL_EXTRA}'],
     check=True,
 )
+import yaml
+
 source_root = str(PROJECT_ROOT / 'src')
 if source_root not in sys.path:
     sys.path.insert(0, source_root)
 importlib.invalidate_caches()
+
+BAF_CONFIG_PATH = PROJECT_ROOT / 'configs/baf/base.yaml'
+BAF_CONFIG = yaml.safe_load(BAF_CONFIG_PATH.read_text())
+INFERENCE_BATCH_SIZE = int(BAF_CONFIG['inference']['batch_size'])
+INFERENCE_CHECKPOINT_EVERY = int(BAF_CONFIG['inference']['checkpoint_every'])
+INFERENCE_PROGRESS_EVERY = int(BAF_CONFIG['inference']['progress_every'])
+
+def run_streaming(command, *, cwd):
+    # Stream a child process into Colab and forward interrupts for clean checkpoints.
+    print('Running:', ' '.join(map(str, command)), flush=True)
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        assert process.stdout is not None
+        for line in process.stdout:
+            print(line, end='', flush=True)
+    except KeyboardInterrupt:
+        print('Interrupt received; asking child process to flush and stop...', flush=True)
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=10)
+        raise
+    return_code = process.wait()
+    if return_code:
+        raise subprocess.CalledProcessError(return_code, command)
 
 for relative in ['data/raw', 'data/canonical', 'upstream', 'prompts', 'base',
                  'sft', 'grpo', 'reports', 'manifests']:
@@ -87,6 +125,9 @@ GIT_COMMIT = subprocess.check_output(
 print('Commit:', GIT_COMMIT)
 print('Persistent BAF workspace:', BAF_ROOT)
 print('Experiment workspace:', RUN_ROOT)
+print('Inference batch size:', INFERENCE_BATCH_SIZE)
+print('Checkpoint every rows:', INFERENCE_CHECKPOINT_EVERY)
+print('Progress every rows:', INFERENCE_PROGRESS_EVERY)
 """
 
 
@@ -409,7 +450,9 @@ def build_base() -> dict[str, Any]:
                 natural-prevalence validation inference from frozen Qwen3.5-4B weights.
 
                 Use a T4. The model loads in 4-bit NF4 with FP16 compute. This notebook does not
-                change weights and does not render or score test.
+                change weights and does not render or score test. It renders and infers only the
+                30% validation rows already marked `review`; upstream allow/block rows never reach
+                Qwen. Balanced train-OOF prompts are rendered later in notebooks 04/05.
                 """
             ),
             bootstrap("[dev,llm]"),
@@ -426,13 +469,14 @@ def build_base() -> dict[str, Any]:
 
                 CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
                 PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
-                PROMPTS = RUN_ROOT / 'prompts/review_prompts.jsonl'
-                CONFIG = PROJECT_ROOT / 'configs/baf/base.yaml'
+                PROMPTS = RUN_ROOT / 'prompts/validation_review_prompts.jsonl'
+                CONFIG = BAF_CONFIG_PATH
                 MODEL_ID = 'Qwen/Qwen3.5-4B'
                 MODEL_REVISION = model_info(MODEL_ID).sha
                 (RUN_ROOT / 'manifests/model_revision.json').write_text(json.dumps({
                     'model_id': MODEL_ID, 'revision': MODEL_REVISION,
                     'repository_commit': GIT_COMMIT,
+                    'inference_batch_size': INFERENCE_BATCH_SIZE,
                 }, indent=2))
                 print('Pinned model:', MODEL_ID, MODEL_REVISION)
 
@@ -440,7 +484,7 @@ def build_base() -> dict[str, Any]:
                     [sys.executable, '-m', 'fraud_detection.cli', 'build-baf-prompts',
                      '--config', str(CONFIG), '--data', str(CANONICAL),
                      '--predictions', str(PREDICTIONS), '--output', str(PROMPTS),
-                     '--splits', 'train_oof', 'validation'],
+                     '--splits', 'validation'],
                     cwd=PROJECT_ROOT, check=True,
                 )
                 """
@@ -451,7 +495,7 @@ def build_base() -> dict[str, Any]:
 
                 records = [json.loads(line) for line in PROMPTS.read_text().splitlines() if line]
                 prompt_frame = pd.DataFrame(records)
-                assert set(prompt_frame.split) == {'train_oof', 'validation'}
+                assert set(prompt_frame.split) == {'validation'}
                 assert prompt_frame.template_sha256.nunique() == 1
                 assert prompt_frame.schema_sha256.nunique() == 1
                 assert prompt_frame.approximate_tokens.max() <= 2048
@@ -464,22 +508,65 @@ def build_base() -> dict[str, Any]:
             ),
             code(
                 """
-                BASE_OUTPUT = RUN_ROOT / 'base/validation.parquet'
-                subprocess.run(
+                # Two batches verify T4 memory and batched generation before the full job.
+                SMOKE_OUTPUT = RUN_ROOT / 'base' / (
+                    f'smoke_bs{INFERENCE_BATCH_SIZE}.parquet'
+                )
+                run_streaming(
+                    [sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
+                     '--model', MODEL_ID, '--revision', MODEL_REVISION,
+                     '--prompts', str(PROMPTS), '--split', 'validation',
+                     '--output', str(SMOKE_OUTPUT), '--id-field', 'application_id',
+                     '--batch-size', str(INFERENCE_BATCH_SIZE),
+                     '--limit', str(INFERENCE_BATCH_SIZE * 2),
+                     '--checkpoint-every', str(INFERENCE_CHECKPOINT_EVERY),
+                     '--progress-every', str(INFERENCE_PROGRESS_EVERY),
+                     '--max-prompt-length', '2048', '--max-new-tokens', '8',
+                     '--load-in-4bit', '--bnb-4bit-use-double-quant',
+                     '--language-model-only'],
+                    cwd=PROJECT_ROOT,
+                )
+                smoke = pd.read_parquet(SMOKE_OUTPUT)
+                assert len(smoke) == INFERENCE_BATCH_SIZE * 2
+                assert smoke.inference_batch_size.eq(INFERENCE_BATCH_SIZE).all()
+                print('Smoke p95 batch latency (s):', smoke.latency_s.quantile(0.95))
+                """
+            ),
+            code(
+                """
+                BASE_OUTPUT = RUN_ROOT / 'base' / (
+                    f'validation_bs{INFERENCE_BATCH_SIZE}.parquet'
+                )
+                LEGACY_OUTPUT = RUN_ROOT / 'base/validation.parquet'
+                for label, output in {'legacy batch-1': LEGACY_OUTPUT,
+                                      'current': BASE_OUTPUT}.items():
+                    partial = output.with_suffix('.partial.jsonl')
+                    saved_rows = 0
+                    if partial.exists():
+                        with partial.open(encoding='utf-8') as handle:
+                            saved_rows = sum(1 for line in handle if line.strip())
+                    print(f'{label} checkpoint: {saved_rows:,} rows at {partial}')
+
+                run_streaming(
                     [sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
                      '--model', MODEL_ID, '--revision', MODEL_REVISION,
                      '--prompts', str(PROMPTS), '--split', 'validation',
                      '--output', str(BASE_OUTPUT), '--id-field', 'application_id',
+                     '--batch-size', str(INFERENCE_BATCH_SIZE),
+                     '--checkpoint-every', str(INFERENCE_CHECKPOINT_EVERY),
+                     '--progress-every', str(INFERENCE_PROGRESS_EVERY),
                      '--max-prompt-length', '2048', '--max-new-tokens', '8',
                      '--load-in-4bit', '--bnb-4bit-use-double-quant',
                      '--language-model-only'],
-                    cwd=PROJECT_ROOT, check=True,
+                    cwd=PROJECT_ROOT,
                 )
                 """
             ),
             code(
                 """
-                REPORT = RUN_ROOT / 'reports/validation_base.json'
+                REPORT = RUN_ROOT / 'reports' / (
+                    f'validation_base_bs{INFERENCE_BATCH_SIZE}.json'
+                )
                 subprocess.run(
                     [sys.executable, '-m', 'fraud_detection.cli', 'score-baf-reviewers',
                      '--data', str(CANONICAL), '--predictions', str(PREDICTIONS),
@@ -517,7 +604,8 @@ def build_sft() -> dict[str, Any]:
                 followed by inference on the untouched natural-prevalence validation review cohort.
 
                 L4 is preferred for time/cost; T4 is supported with 4-bit NF4, batch size 1, and
-                gradient accumulation. The fixed prompt is unchanged.
+                gradient accumulation. Trainer checkpoints are stored on Drive and automatically
+                resumed. Validation inference uses the same batched, resumable runner as Base.
                 """
             ),
             bootstrap("[dev,llm]"),
@@ -530,34 +618,53 @@ def build_sft() -> dict[str, Any]:
                 import pandas as pd
                 from datasets import Dataset
                 from peft import LoraConfig
-                from transformers import AutoModelForMultimodalLM, AutoProcessor, BitsAndBytesConfig
+                from transformers import AutoModelForCausalLM, AutoProcessor, BitsAndBytesConfig
+                from transformers.trainer_utils import get_last_checkpoint
                 from trl import SFTConfig, SFTTrainer
 
                 assert torch.cuda.is_available(), 'Select a GPU runtime.'
                 print(torch.cuda.get_device_name(0))
-                PROMPTS = RUN_ROOT / 'prompts/review_prompts.jsonl'
+                CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
+                PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
+                TRAIN_PROMPTS = RUN_ROOT / 'prompts/train_oof_balanced_prompts.jsonl'
+                VALIDATION_PROMPTS = RUN_ROOT / 'prompts/validation_review_prompts.jsonl'
                 MODEL_MANIFEST = json.loads(
                     (RUN_ROOT / 'manifests/model_revision.json').read_text()
                 )
                 MODEL_ID = MODEL_MANIFEST['model_id']
                 MODEL_REVISION = MODEL_MANIFEST['revision']
+                assert MODEL_MANIFEST['inference_batch_size'] == INFERENCE_BATCH_SIZE
                 SFT_DIR = RUN_ROOT / 'sft'
+                SFT_CHECKPOINTS = SFT_DIR / 'checkpoints'
                 ADAPTER = SFT_DIR / 'adapter'
-                assert PROMPTS.exists(), 'Run BAF notebook 03 first.'
+                assert VALIDATION_PROMPTS.exists(), 'Run BAF notebook 03 first.'
+                subprocess.run(
+                    [sys.executable, '-m', 'fraud_detection.cli', 'build-baf-prompts',
+                     '--config', str(BAF_CONFIG_PATH), '--data', str(CANONICAL),
+                     '--predictions', str(PREDICTIONS), '--output', str(TRAIN_PROMPTS),
+                     '--splits', 'train_oof', '--balance-ground-truth'],
+                    cwd=PROJECT_ROOT, check=True,
+                )
                 """
             ),
             code(
                 """
-                frame = pd.DataFrame([
-                    json.loads(line) for line in PROMPTS.read_text().splitlines() if line
+                train = pd.DataFrame([
+                    json.loads(line) for line in TRAIN_PROMPTS.read_text().splitlines() if line
                 ])
-                train = frame.loc[frame.split.eq('train_oof')].copy()
-                validation = frame.loc[frame.split.eq('validation')].copy()
-                minority = int(train.ground_truth.value_counts().min())
-                train = (pd.concat([
-                    group.sample(minority, random_state=2026)
-                    for _, group in train.groupby('ground_truth')
-                ], ignore_index=True).sample(frac=1, random_state=2026).reset_index(drop=True))
+                validation = pd.DataFrame([
+                    json.loads(line)
+                    for line in VALIDATION_PROMPTS.read_text().splitlines() if line
+                ])
+                assert set(train.split) == {'train_oof'}
+                assert train.ground_truth.value_counts().nunique() == 1
+                evaluation_rows_per_class = min(
+                    500, int(validation.ground_truth.value_counts().min())
+                )
+                validation = pd.concat([
+                    group.sample(evaluation_rows_per_class, random_state=2026)
+                    for _, group in validation.groupby('ground_truth')
+                ], ignore_index=True).sample(frac=1, random_state=2026).reset_index(drop=True)
 
                 def sft_record(row):
                     target = f"RISK_LEVEL: {5 if int(row.ground_truth) else 1}"
@@ -583,7 +690,11 @@ def build_sft() -> dict[str, Any]:
                     bnb_4bit_use_double_quant=True,
                 )
                 processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-                model = AutoModelForMultimodalLM.from_pretrained(
+                tokenizer = processor.tokenizer
+                tokenizer.padding_side = 'left'
+                if tokenizer.pad_token_id is None:
+                    tokenizer.pad_token = tokenizer.eos_token
+                model = AutoModelForCausalLM.from_pretrained(
                     MODEL_ID, revision=MODEL_REVISION, quantization_config=quantization,
                     dtype=torch.float16, device_map='auto',
                 )
@@ -593,7 +704,7 @@ def build_sft() -> dict[str, Any]:
                     exclude_modules=r'.*(visual|vision).*',
                 )
                 training_args = SFTConfig(
-                    output_dir=str(SFT_DIR / 'checkpoints'), num_train_epochs=2,
+                    output_dir=str(SFT_CHECKPOINTS), num_train_epochs=2,
                     learning_rate=2e-5, per_device_train_batch_size=1,
                     gradient_accumulation_steps=32, per_device_eval_batch_size=1,
                     eval_strategy='steps', eval_steps=50, save_strategy='steps',
@@ -603,10 +714,18 @@ def build_sft() -> dict[str, Any]:
                 )
                 trainer = SFTTrainer(
                     model=model, args=training_args, train_dataset=train_ds,
-                    eval_dataset=validation_ds, processing_class=processor,
+                    eval_dataset=validation_ds, processing_class=tokenizer,
                     peft_config=peft_config,
                 )
-                trainer.train()
+                last_checkpoint = (
+                    get_last_checkpoint(str(SFT_CHECKPOINTS))
+                    if SFT_CHECKPOINTS.exists() else None
+                )
+                print('SFT resume checkpoint:', last_checkpoint or 'none; starting fresh')
+                torch.cuda.reset_peak_memory_stats()
+                trainer.train(resume_from_checkpoint=last_checkpoint)
+                print('SFT peak GPU allocated GiB:',
+                      torch.cuda.max_memory_allocated() / 1024**3)
                 trainer.save_model(str(ADAPTER))
                 processor.save_pretrained(str(ADAPTER))
                 print('Saved adapter:', ADAPTER)
@@ -620,25 +739,31 @@ def build_sft() -> dict[str, Any]:
                 gc.collect()
                 torch.cuda.empty_cache()
 
-                SFT_OUTPUT = SFT_DIR / 'validation.parquet'
-                subprocess.run(
+                SFT_OUTPUT = SFT_DIR / f'validation_bs{INFERENCE_BATCH_SIZE}.parquet'
+                run_streaming(
                     [sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
                      '--model', MODEL_ID, '--revision', MODEL_REVISION,
-                     '--adapter', str(ADAPTER), '--prompts', str(PROMPTS),
+                     '--adapter', str(ADAPTER), '--prompts', str(VALIDATION_PROMPTS),
                      '--split', 'validation', '--output', str(SFT_OUTPUT),
-                     '--id-field', 'application_id', '--max-prompt-length', '2048',
+                     '--id-field', 'application_id',
+                     '--batch-size', str(INFERENCE_BATCH_SIZE),
+                     '--checkpoint-every', str(INFERENCE_CHECKPOINT_EVERY),
+                     '--progress-every', str(INFERENCE_PROGRESS_EVERY),
+                     '--max-prompt-length', '2048',
                      '--max-new-tokens', '8', '--load-in-4bit',
                      '--bnb-4bit-use-double-quant', '--language-model-only'],
-                    cwd=PROJECT_ROOT, check=True,
+                    cwd=PROJECT_ROOT,
                 )
                 """
             ),
             code(
                 """
-                CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
-                PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
-                BASE_OUTPUT = RUN_ROOT / 'base/validation.parquet'
-                REPORT = RUN_ROOT / 'reports/validation_base_sft.json'
+                BASE_OUTPUT = RUN_ROOT / 'base' / (
+                    f'validation_bs{INFERENCE_BATCH_SIZE}.parquet'
+                )
+                REPORT = RUN_ROOT / 'reports' / (
+                    f'validation_base_sft_bs{INFERENCE_BATCH_SIZE}.json'
+                )
                 subprocess.run(
                     [sys.executable, '-m', 'fraud_detection.cli', 'score-baf-reviewers',
                      '--data', str(CANONICAL), '--predictions', str(PREDICTIONS),
@@ -683,36 +808,47 @@ def build_grpo() -> dict[str, Any]:
             code(
                 """
                 import json
+                import subprocess
+                import sys
                 import torch
                 import pandas as pd
                 from datasets import Dataset
                 from peft import LoraConfig
                 from transformers import AutoProcessor, BitsAndBytesConfig
+                from transformers.trainer_utils import get_last_checkpoint
                 from trl import GRPOConfig, GRPOTrainer
 
                 from fraud_detection.baf.rewards import baf_outcome_rewards
 
                 assert torch.cuda.is_available(), 'Select an L4 or A100 runtime.'
                 print(torch.cuda.get_device_name(0))
-                PROMPTS = RUN_ROOT / 'prompts/review_prompts.jsonl'
+                CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
+                PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
+                TRAIN_PROMPTS = RUN_ROOT / 'prompts/train_oof_balanced_prompts.jsonl'
+                VALIDATION_PROMPTS = RUN_ROOT / 'prompts/validation_review_prompts.jsonl'
                 MODEL_MANIFEST = json.loads(
                     (RUN_ROOT / 'manifests/model_revision.json').read_text()
                 )
                 MODEL_ID = MODEL_MANIFEST['model_id']
                 MODEL_REVISION = MODEL_MANIFEST['revision']
+                assert MODEL_MANIFEST['inference_batch_size'] == INFERENCE_BATCH_SIZE
                 GRPO_DIR = RUN_ROOT / 'grpo'
                 ADAPTER = GRPO_DIR / 'adapter'
-                assert PROMPTS.exists(), 'Run BAF notebook 03 first.'
+                assert VALIDATION_PROMPTS.exists(), 'Run BAF notebook 03 first.'
+                if not TRAIN_PROMPTS.exists():
+                    subprocess.run(
+                        [sys.executable, '-m', 'fraud_detection.cli', 'build-baf-prompts',
+                         '--config', str(BAF_CONFIG_PATH), '--data', str(CANONICAL),
+                         '--predictions', str(PREDICTIONS), '--output', str(TRAIN_PROMPTS),
+                         '--splits', 'train_oof', '--balance-ground-truth'],
+                        cwd=PROJECT_ROOT, check=True,
+                    )
 
-                frame = pd.DataFrame([
-                    json.loads(line) for line in PROMPTS.read_text().splitlines() if line
+                train = pd.DataFrame([
+                    json.loads(line) for line in TRAIN_PROMPTS.read_text().splitlines() if line
                 ])
-                train = frame.loc[frame.split.eq('train_oof')].copy()
-                minority = int(train.ground_truth.value_counts().min())
-                train = (pd.concat([
-                    group.sample(minority, random_state=2026)
-                    for _, group in train.groupby('ground_truth')
-                ], ignore_index=True).sample(frac=1, random_state=2026).reset_index(drop=True))
+                assert set(train.split) == {'train_oof'}
+                assert train.ground_truth.value_counts().nunique() == 1
                 train_ds = Dataset.from_list([
                     {'prompt': row.messages, 'ground_truth': int(row.ground_truth),
                      'application_id': row.application_id}
@@ -735,12 +871,19 @@ def build_grpo() -> dict[str, Any]:
                     exclude_modules=r'.*(visual|vision).*',
                 )
                 processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+                tokenizer = processor.tokenizer
+                tokenizer.padding_side = 'left'
+                if tokenizer.pad_token_id is None:
+                    tokenizer.pad_token = tokenizer.eos_token
 
                 # First set MAX_STEPS=2. After the smoke test succeeds, set it to -1 and rerun
                 # this cell plus the training cell for the declared one-epoch experiment.
                 MAX_STEPS = 2
+                GRPO_CHECKPOINTS = GRPO_DIR / (
+                    'smoke_checkpoints' if MAX_STEPS != -1 else 'checkpoints'
+                )
                 args = GRPOConfig(
-                    output_dir=str(GRPO_DIR / 'checkpoints'), learning_rate=1e-6,
+                    output_dir=str(GRPO_CHECKPOINTS), learning_rate=1e-6,
                     num_train_epochs=1, max_steps=MAX_STEPS,
                     per_device_train_batch_size=1, gradient_accumulation_steps=16,
                     num_generations=4, max_prompt_length=2048, max_completion_length=8,
@@ -751,7 +894,7 @@ def build_grpo() -> dict[str, Any]:
                 )
                 trainer = GRPOTrainer(
                     model=MODEL_ID, reward_funcs=baf_outcome_rewards, args=args,
-                    train_dataset=train_ds, processing_class=processor,
+                    train_dataset=train_ds, processing_class=tokenizer,
                     quantization_config=quantization, peft_config=peft_config,
                 )
                 print('MAX_STEPS:', MAX_STEPS)
@@ -766,7 +909,14 @@ def build_grpo() -> dict[str, Any]:
             ),
             code(
                 """
-                trainer.train()
+                last_checkpoint = None
+                if MAX_STEPS == -1 and GRPO_CHECKPOINTS.exists():
+                    last_checkpoint = get_last_checkpoint(str(GRPO_CHECKPOINTS))
+                print('GRPO resume checkpoint:', last_checkpoint or 'none; starting fresh')
+                torch.cuda.reset_peak_memory_stats()
+                trainer.train(resume_from_checkpoint=last_checkpoint)
+                print('GRPO peak GPU allocated GiB:',
+                      torch.cuda.max_memory_allocated() / 1024**3)
                 if MAX_STEPS != -1:
                     print('Smoke run finished; no publishable adapter was written.')
                 else:
@@ -779,23 +929,26 @@ def build_grpo() -> dict[str, Any]:
                 """
                 if MAX_STEPS == -1:
                     import gc
-                    import subprocess
-                    import sys
-
                     del trainer
                     gc.collect()
                     torch.cuda.empty_cache()
 
-                    GRPO_OUTPUT = GRPO_DIR / 'validation.parquet'
-                    subprocess.run(
+                    GRPO_OUTPUT = (
+                        GRPO_DIR / f'validation_bs{INFERENCE_BATCH_SIZE}.parquet'
+                    )
+                    run_streaming(
                         [sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
                          '--model', MODEL_ID, '--revision', MODEL_REVISION,
-                         '--adapter', str(ADAPTER), '--prompts', str(PROMPTS),
+                         '--adapter', str(ADAPTER), '--prompts', str(VALIDATION_PROMPTS),
                          '--split', 'validation', '--output', str(GRPO_OUTPUT),
-                         '--id-field', 'application_id', '--max-prompt-length', '2048',
+                         '--id-field', 'application_id',
+                         '--batch-size', str(INFERENCE_BATCH_SIZE),
+                         '--checkpoint-every', str(INFERENCE_CHECKPOINT_EVERY),
+                         '--progress-every', str(INFERENCE_PROGRESS_EVERY),
+                         '--max-prompt-length', '2048',
                          '--max-new-tokens', '8', '--load-in-4bit',
                          '--bnb-4bit-use-double-quant', '--language-model-only'],
-                        cwd=PROJECT_ROOT, check=True,
+                        cwd=PROJECT_ROOT,
                     )
                 else:
                     print('Set MAX_STEPS=-1 and complete training before validation inference.')
@@ -835,14 +988,42 @@ def build_evaluation() -> dict[str, Any]:
                 CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
                 PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
                 outputs = {
-                    'base': RUN_ROOT / 'base/validation.parquet',
-                    'sft': RUN_ROOT / 'sft/validation.parquet',
-                    'grpo': RUN_ROOT / 'grpo/validation.parquet',
+                    'base': RUN_ROOT / 'base' / f'validation_bs{INFERENCE_BATCH_SIZE}.parquet',
+                    'sft': RUN_ROOT / 'sft' / f'validation_bs{INFERENCE_BATCH_SIZE}.parquet',
+                    'grpo': RUN_ROOT / 'grpo' / f'validation_bs{INFERENCE_BATCH_SIZE}.parquet',
                 }
                 for name, path in outputs.items():
                     assert path.exists(), f'Missing {name}: {path}'
 
-                REPORT = RUN_ROOT / 'reports/validation_final.json'
+                validation_predictions = pd.read_parquet(PREDICTIONS)
+                expected_review_ids = set(validation_predictions.loc[
+                    validation_predictions.split.eq('validation')
+                    & validation_predictions.route_action.eq('review'),
+                    'application_id',
+                ].astype(str))
+                artifact_audit = []
+                prompt_hashes = set()
+                for name, path in outputs.items():
+                    frame = pd.read_parquet(path)
+                    observed_ids = set(frame.application_id.astype(str))
+                    assert observed_ids == expected_review_ids, (
+                        f'{name} is incomplete or belongs to another review cohort'
+                    )
+                    assert frame.inference_batch_size.eq(INFERENCE_BATCH_SIZE).all()
+                    assert frame.prompt_sha256.nunique() == 1
+                    prompt_hashes.add(frame.prompt_sha256.iloc[0])
+                    artifact_audit.append({
+                        'system': name,
+                        'rows': len(frame),
+                        'batch_size': int(frame.inference_batch_size.iloc[0]),
+                        'prompt_sha256': frame.prompt_sha256.iloc[0],
+                    })
+                assert len(prompt_hashes) == 1
+                display(pd.DataFrame(artifact_audit))
+
+                REPORT = RUN_ROOT / 'reports' / (
+                    f'validation_final_bs{INFERENCE_BATCH_SIZE}.json'
+                )
                 command = [sys.executable, '-m', 'fraud_detection.cli',
                            'score-baf-reviewers', '--data', str(CANONICAL),
                            '--predictions', str(PREDICTIONS), '--split', 'validation']
@@ -876,7 +1057,9 @@ def build_evaluation() -> dict[str, Any]:
                 }
                 scorecard = pd.DataFrame(rows).T
                 display(scorecard)
-                scorecard.to_csv(RUN_ROOT / 'reports/validation_final.csv')
+                scorecard.to_csv(
+                    RUN_ROOT / 'reports' / f'validation_final_bs{INFERENCE_BATCH_SIZE}.csv'
+                )
                 """
             ),
             code(
@@ -903,6 +1086,71 @@ def build_evaluation() -> dict[str, Any]:
                 The main claim is bounded: adding a fixed Qwen reviewer to low-confidence LightGBM
                 account-opening decisions, and measuring the incremental effect of SFT and GRPO.
                 It is not a Coinbase reproduction claim.
+                """
+            ),
+            code(
+                """
+                # Keep this False until validation choices and artifact hashes are frozen.
+                OPEN_SEALED_TEST = False
+
+                if not OPEN_SEALED_TEST:
+                    print('Month 7 remains sealed. Set OPEN_SEALED_TEST=True exactly once after freeze.')
+                else:
+                    TEST_PROMPTS = RUN_ROOT / 'prompts/test_review_prompts.jsonl'
+                    subprocess.run(
+                        [sys.executable, '-m', 'fraud_detection.cli', 'build-baf-prompts',
+                         '--config', str(BAF_CONFIG_PATH), '--data', str(CANONICAL),
+                         '--predictions', str(PREDICTIONS), '--output', str(TEST_PROMPTS),
+                         '--splits', 'test'],
+                        cwd=PROJECT_ROOT, check=True,
+                    )
+                    model_manifest = json.loads(
+                        (RUN_ROOT / 'manifests/model_revision.json').read_text()
+                    )
+                    model_id = model_manifest['model_id']
+                    model_revision = model_manifest['revision']
+                    assert model_manifest['inference_batch_size'] == INFERENCE_BATCH_SIZE
+                    test_outputs = {
+                        'base': (RUN_ROOT / 'base' /
+                                 f'test_bs{INFERENCE_BATCH_SIZE}.parquet', None),
+                        'sft': (RUN_ROOT / 'sft' /
+                                f'test_bs{INFERENCE_BATCH_SIZE}.parquet',
+                                RUN_ROOT / 'sft/adapter'),
+                        'grpo': (RUN_ROOT / 'grpo' /
+                                 f'test_bs{INFERENCE_BATCH_SIZE}.parquet',
+                                 RUN_ROOT / 'grpo/adapter'),
+                    }
+                    for name, (output, adapter) in test_outputs.items():
+                        command = [
+                            sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
+                            '--model', model_id, '--revision', model_revision,
+                            '--prompts', str(TEST_PROMPTS), '--split', 'test',
+                            '--output', str(output), '--id-field', 'application_id',
+                            '--batch-size', str(INFERENCE_BATCH_SIZE),
+                            '--checkpoint-every', str(INFERENCE_CHECKPOINT_EVERY),
+                            '--progress-every', str(INFERENCE_PROGRESS_EVERY),
+                            '--max-prompt-length', '2048', '--max-new-tokens', '8',
+                            '--load-in-4bit', '--bnb-4bit-use-double-quant',
+                            '--language-model-only',
+                        ]
+                        if adapter is not None:
+                            assert adapter.exists(), f'Missing {name} adapter: {adapter}'
+                            command += ['--adapter', str(adapter)]
+                        run_streaming(command, cwd=PROJECT_ROOT)
+
+                    TEST_REPORT = RUN_ROOT / 'reports' / (
+                        f'test_final_bs{INFERENCE_BATCH_SIZE}.json'
+                    )
+                    command = [
+                        sys.executable, '-m', 'fraud_detection.cli',
+                        'score-baf-reviewers', '--data', str(CANONICAL),
+                        '--predictions', str(PREDICTIONS), '--split', 'test',
+                    ]
+                    for name, (output, _) in test_outputs.items():
+                        command += ['--system', f'{name}={output}']
+                    command += ['--output', str(TEST_REPORT)]
+                    subprocess.run(command, cwd=PROJECT_ROOT, check=True)
+                    print('Saved sealed test report:', TEST_REPORT)
                 """
             ),
         ],

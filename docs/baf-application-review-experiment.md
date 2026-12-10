@@ -92,7 +92,11 @@ floor by only 0.34 percentage points at 30% review while consuming all of the fi
 1% legitimate-decline budget, so it is retained only as sensitivity analysis.
 
 `train_oof` review rows are the only fine-tuning rows. They are class-balanced for
-SFT and GRPO training. Validation and test preserve natural prevalence.
+SFT and GRPO training before prompt rendering, so the approximately 160,000-row
+review pool is not sent wholesale through training or generation. Validation and
+test preserve natural prevalence. Base, SFT, and GRPO inference runs only on rows
+whose frozen upstream action is `review`; upstream `allow` and `block` rows never
+become LLM prompts.
 
 ## Systems compared
 
@@ -129,13 +133,19 @@ after observing validation without declaring a new experiment.
 | Stage | First choice | Escalation rule |
 |---|---|---|
 | data, LightGBM, routing | CPU | none |
-| Base/SFT/GRPO inference | T4, 4-bit NF4, FP16 compute | L4 only for measured throughput benefit |
+| Base/SFT/GRPO inference | T4, 4-bit NF4, FP16 compute, batch size 16 after smoke | Reduce to 8 only after smoke OOM; use L4 only for measured throughput benefit |
 | SFT QLoRA | L4 | T4 is supported but slower |
 | GRPO QLoRA smoke/full | L4 | A100 only after L4 OOM or lower projected total cost |
 
 Base, SFT, and GRPO final inference must use the same GPU class, quantization,
 prompt file, decoding, and output policy. The model revision, prompt hashes, adapter
 hashes, and repository commit are persisted with artifacts.
+
+Inference writes a durable JSONL checkpoint to Drive every 64 rows and prints rows,
+percentage, throughput, ETA, and GPU allocated/reserved/peak memory. Restarting the
+same frozen model/revision/prompt/adapter/batch command validates the saved prefix and
+continues at the next row. SFT and full GRPO training likewise resume from their
+latest Trainer checkpoint; GRPO smoke checkpoints are isolated from the full run.
 
 ## Run order
 

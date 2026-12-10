@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,11 @@ from transformers import (
     AutoModelForMultimodalLM,
     AutoProcessor,
     BitsAndBytesConfig,
+)
+
+from fraud_detection.evaluation.inference_checkpoint import (
+    read_inference_checkpoint,
+    validate_inference_checkpoint,
 )
 
 
@@ -50,47 +56,6 @@ def artifact_sha256(path: Path | None) -> str | None:
     return digest.hexdigest()
 
 
-def validate_saved_rows(
-    saved: list[dict[str, Any]],
-    records: list[dict[str, Any]],
-    *,
-    model: str,
-    revision: str,
-    prompt_sha256: str,
-    id_field: str,
-    adapter: str | None,
-    adapter_sha256: str | None,
-) -> None:
-    if len(saved) > len(records):
-        raise ValueError("Saved inference has more rows than the selected prompt cohort")
-    for index, row in enumerate(saved):
-        expected = records[index]
-        if (
-            str(row.get(id_field)) != str(expected[id_field])
-            or row.get("model") != model
-            or row.get("revision") != revision
-            or row.get("prompt_sha256") != prompt_sha256
-            or row.get("adapter") != adapter
-            or row.get("adapter_sha256") != adapter_sha256
-        ):
-            raise ValueError(
-                f"Saved inference differs from this model/revision/prompt at row {index + 1}; "
-                "use a different output path for a new experiment"
-            )
-
-
-def read_checkpoint(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    # A terminated process may leave an unfinished final JSON line.
-    with path.open("rb+") as handle:
-        data = handle.read()
-        last_complete = data.rfind(b"\n") + 1
-        if last_complete < len(data):
-            handle.truncate(last_complete)
-    return [json.loads(line) for line in data[:last_complete].splitlines() if line.strip()]
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate frozen Qwen fraud-review outputs")
     parser.add_argument("--model", required=True, help="HF model ID or merged local checkpoint")
@@ -100,8 +65,10 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-prompt-length", type=int, default=8192)
     parser.add_argument("--max-new-tokens", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--checkpoint-every", type=int, default=100)
+    parser.add_argument("--progress-every", type=int, default=100)
     parser.add_argument(
         "--id-field",
         choices=["auto", "transaction_id", "application_id"],
@@ -123,6 +90,10 @@ def main() -> None:
 
     if args.checkpoint_every < 1:
         raise ValueError("--checkpoint-every must be positive")
+    if args.progress_every < 1:
+        raise ValueError("--progress-every must be positive")
+    if args.batch_size < 1:
+        raise ValueError("--batch-size must be positive")
 
     records = [row for row in read_jsonl(args.prompts) if row["split"] == args.split]
     if args.limit:
@@ -145,7 +116,7 @@ def main() -> None:
     checkpoint = args.output.with_suffix(".partial.jsonl")
     if args.output.exists():
         existing = pd.read_parquet(args.output).to_dict("records")
-        validate_saved_rows(
+        validate_inference_checkpoint(
             existing,
             records,
             model=args.model,
@@ -154,13 +125,14 @@ def main() -> None:
             id_field=id_field,
             adapter=adapter,
             adapter_sha256=adapter_sha256,
+            inference_batch_size=args.batch_size,
         )
         if len(existing) == len(records):
             print(f"Already complete: {args.output} ({len(records):,} rows)", flush=True)
             return
         raise ValueError(f"Incomplete final output: {args.output}")
-    outputs = read_checkpoint(checkpoint)
-    validate_saved_rows(
+    outputs = read_inference_checkpoint(checkpoint)
+    validate_inference_checkpoint(
         outputs,
         records,
         model=args.model,
@@ -169,11 +141,19 @@ def main() -> None:
         id_field=id_field,
         adapter=adapter,
         adapter_sha256=adapter_sha256,
+        inference_batch_size=args.batch_size,
     )
-    print(
-        f"Inference {args.output.stem}: {len(outputs):,}/{len(records):,} rows already saved",
-        flush=True,
-    )
+    if outputs:
+        print(
+            f"RESUME checkpoint={checkpoint} saved={len(outputs):,}/{len(records):,} "
+            f"next_row={len(outputs) + 1:,}",
+            flush=True,
+        )
+    else:
+        print(
+            f"START checkpoint={checkpoint} total_rows={len(records):,}",
+            flush=True,
+        )
 
     if not torch.cuda.is_available():
         raise RuntimeError("This evaluator is intended for a Colab GPU runtime")
@@ -201,6 +181,12 @@ def main() -> None:
         flush=True,
     )
     processor = AutoProcessor.from_pretrained(args.model, revision=args.revision)
+    tokenizer = getattr(processor, "tokenizer", processor)
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        if tokenizer.eos_token is None:
+            raise ValueError("The processor has neither a pad token nor an EOS token")
+        tokenizer.pad_token = tokenizer.eos_token
     load_options = {
         "revision": args.revision,
         "dtype": dtype,
@@ -238,30 +224,44 @@ def main() -> None:
         json.dumps({"model_memory_bytes": int(model.get_memory_footprint())}),
         flush=True,
     )
+    torch.cuda.reset_peak_memory_stats()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    initial_saved = len(outputs)
     started_total = time.perf_counter()
     with checkpoint.open("a", encoding="utf-8") as checkpoint_handle:
-        for index, row in enumerate(records[len(outputs) :], start=len(outputs) + 1):
+        pending = records[len(outputs) :]
+        for batch_start in range(0, len(pending), args.batch_size):
+            batch_records = pending[batch_start : batch_start + args.batch_size]
             inputs = processor.apply_chat_template(
-                row["messages"],
+                [row["messages"] for row in batch_records],
                 tokenize=True,
                 add_generation_prompt=True,
                 return_dict=True,
                 return_tensors="pt",
                 enable_thinking=False,
+                padding=True,
             ).to(model.device)
             # Qwen3.5's shared processor emits this multimodal-only key even for a
             # text-only prompt. AutoModelForCausalLM correctly rejects it as unused.
             if loaded_as_causal_lm:
                 inputs.pop("mm_token_type_ids", None)
-            if inputs["input_ids"].shape[1] > args.max_prompt_length:
+            if "attention_mask" in inputs:
+                prompt_lengths = [
+                    int(value) for value in inputs["attention_mask"].sum(dim=1).tolist()
+                ]
+            else:
+                prompt_lengths = [int(inputs["input_ids"].shape[1])] * len(batch_records)
+            longest_prompt = max(prompt_lengths)
+            if longest_prompt > args.max_prompt_length:
+                longest_index = prompt_lengths.index(longest_prompt)
+                longest_row = batch_records[longest_index]
                 raise ValueError(
-                    f"Prompt {row[id_field]} has {inputs['input_ids'].shape[1]} tokens; "
+                    f"Prompt {longest_row[id_field]} has {longest_prompt} tokens; "
                     f"maximum is {args.max_prompt_length}. Rebuild and version the prompt instead "
                     "of silently truncating it."
                 )
-            prompt_tokens = int(inputs["input_ids"].shape[1])
+            input_width = int(inputs["input_ids"].shape[1])
             started = time.perf_counter()
             with torch.inference_mode():
                 generated = model.generate(
@@ -269,45 +269,80 @@ def main() -> None:
                     max_new_tokens=args.max_new_tokens,
                     do_sample=False,
                 )
-            latency = time.perf_counter() - started
-            response = processor.decode(
-                generated[0, inputs.input_ids.shape[1] :], skip_special_tokens=True
-            ).strip()
-            output = {
-                id_field: row[id_field],
-                "upstream_score": float(row["upstream_score"]),
-                "prompt_version": row["prompt_version"],
-                "prompt_components": json.dumps(row.get("prompt_components", {}), sort_keys=True),
-                "history_events": int(row.get("history_events", 0)),
-                "prompt_tokens": prompt_tokens,
-                "response": response,
-                "latency_s": latency,
-                "model": args.model,
-                "revision": args.revision,
-                "prompt_sha256": prompt_sha256,
-                "load_in_4bit": bool(args.load_in_4bit),
-                "adapter": adapter,
-                "adapter_sha256": adapter_sha256,
-            }
-            for optional_field in (
-                "amount",
-                "event_time",
-                "application_month",
-                "template_sha256",
-                "schema_sha256",
+            batch_latency = time.perf_counter() - started
+            responses = [
+                processor.decode(tokens, skip_special_tokens=True).strip()
+                for tokens in generated[:, input_width:]
+            ]
+            completed_before = len(outputs)
+            for row, prompt_tokens, response in zip(
+                batch_records, prompt_lengths, responses, strict=True
             ):
-                if optional_field in row:
-                    output[optional_field] = row[optional_field]
-            if row.get("split") != "test" and "ground_truth" in row:
-                output["ground_truth"] = int(row["ground_truth"])
-            outputs.append(output)
-            checkpoint_handle.write(json.dumps(output, separators=(",", ":")) + "\n")
-            if index % args.checkpoint_every == 0 or index == len(records):
-                checkpoint_handle.flush()
-                elapsed = time.perf_counter() - started_total
+                output = {
+                    id_field: row[id_field],
+                    "upstream_score": float(row["upstream_score"]),
+                    "prompt_version": row["prompt_version"],
+                    "prompt_components": json.dumps(
+                        row.get("prompt_components", {}), sort_keys=True
+                    ),
+                    "history_events": int(row.get("history_events", 0)),
+                    "prompt_tokens": prompt_tokens,
+                    "response": response,
+                    "latency_s": batch_latency,
+                    "inference_batch_size": args.batch_size,
+                    "effective_batch_size": len(batch_records),
+                    "model": args.model,
+                    "revision": args.revision,
+                    "prompt_sha256": prompt_sha256,
+                    "load_in_4bit": bool(args.load_in_4bit),
+                    "adapter": adapter,
+                    "adapter_sha256": adapter_sha256,
+                }
+                for optional_field in (
+                    "amount",
+                    "event_time",
+                    "application_month",
+                    "template_sha256",
+                    "schema_sha256",
+                ):
+                    if optional_field in row:
+                        output[optional_field] = row[optional_field]
+                if row.get("split") != "test" and "ground_truth" in row:
+                    output["ground_truth"] = int(row["ground_truth"])
+                outputs.append(output)
+                checkpoint_handle.write(json.dumps(output, separators=(",", ":")) + "\n")
+            checkpoint_handle.flush()
+            completed = len(outputs)
+            crossed_checkpoint_boundary = (
+                completed // args.checkpoint_every > completed_before // args.checkpoint_every
+            )
+            if crossed_checkpoint_boundary or completed == len(records):
+                try:
+                    os.fsync(checkpoint_handle.fileno())
+                except OSError as exc:
+                    print(f"CHECKPOINT fsync warning: {exc}", flush=True)
                 print(
-                    f"{args.output.stem}: {index:,}/{len(records):,} "
-                    f"({index / len(records):.1%}); session elapsed {elapsed / 60:.1f} min",
+                    f"CHECKPOINT saved={completed:,}/{len(records):,} path={checkpoint}",
+                    flush=True,
+                )
+            crossed_progress_boundary = (
+                completed // args.progress_every > completed_before // args.progress_every
+            )
+            if crossed_progress_boundary or completed == len(records):
+                elapsed = time.perf_counter() - started_total
+                session_rows = completed - initial_saved
+                rows_per_second = session_rows / elapsed if elapsed else 0.0
+                remaining = len(records) - completed
+                eta_seconds = remaining / rows_per_second if rows_per_second else float("inf")
+                allocated_gib = torch.cuda.memory_allocated() / 1024**3
+                reserved_gib = torch.cuda.memory_reserved() / 1024**3
+                peak_gib = torch.cuda.max_memory_allocated() / 1024**3
+                print(
+                    f"{args.output.stem}: {completed:,}/{len(records):,} "
+                    f"({completed / len(records):.1%}); elapsed={elapsed / 60:.1f}m "
+                    f"rate={rows_per_second:.2f} rows/s eta={eta_seconds / 60:.1f}m "
+                    f"gpu_alloc={allocated_gib:.2f}GiB reserved={reserved_gib:.2f}GiB "
+                    f"peak={peak_gib:.2f}GiB",
                     flush=True,
                 )
 

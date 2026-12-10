@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 
 import numpy as np
@@ -26,6 +27,7 @@ from fraud_detection.baf.prompt import (
 from fraud_detection.baf.rewards import baf_outcome_rewards
 from fraud_detection.baf.routing import select_baf_uncertainty_router
 from fraud_detection.baf.upstream import train_baf_upstream
+from fraud_detection.cli import command_build_baf_prompts
 
 
 def _raw_baf(rows: int = 16) -> pd.DataFrame:
@@ -230,6 +232,41 @@ def test_baf_prompt_renderer_and_policy_use_identical_review_ids() -> None:
     report = evaluate_baf_reviewer(population, outputs)
     assert report["reviewer"]["parse_success_rate"] == 1.0
     assert report["combined_policy"]["recall"] >= report["upstream_only"]["recall"]
+
+
+def test_baf_training_prompts_are_balanced_before_rendering(tmp_path) -> None:
+    canonical = canonicalize_baf(_raw_baf(24))
+    canonical["is_fraud"] = [0] * 18 + [1] * 6
+    predictions = canonical[["application_id", "application_month"]].copy()
+    predictions["upstream_score"] = np.linspace(0.01, 0.99, len(predictions))
+    predictions["split"] = "train_oof"
+    predictions["route_action"] = "review"
+
+    data_path = tmp_path / "baf.parquet"
+    predictions_path = tmp_path / "predictions.parquet"
+    config_path = tmp_path / "config.yaml"
+    output_path = tmp_path / "prompts.jsonl"
+    canonical.to_parquet(data_path, index=False)
+    predictions.to_parquet(predictions_path, index=False)
+    config_path.write_text(
+        "prompt:\n  version: baf-test-v1\n  target_input_tokens: 2048\n",
+        encoding="utf-8",
+    )
+    command_build_baf_prompts(
+        argparse.Namespace(
+            config=str(config_path),
+            data=str(data_path),
+            predictions=str(predictions_path),
+            output=str(output_path),
+            splits=["train_oof"],
+            balance_ground_truth=True,
+        )
+    )
+
+    records = [json.loads(line) for line in output_path.read_text().splitlines()]
+    labels = pd.Series([record["ground_truth"] for record in records])
+    assert len(records) == 12
+    assert labels.value_counts().to_dict() == {0: 6, 1: 6}
 
 
 def test_baf_grpo_reward_matches_level_five_policy_and_asymmetric_cost() -> None:

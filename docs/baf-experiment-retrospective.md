@@ -71,6 +71,8 @@ BAF 也有明确限制：它是隐私保护的合成数据，缺少可连接的�
 | Colab 重启后变量和函数消失 | Notebook 文件是否损坏 | Drive 文件还在，但 runtime 内存已释放 | 新 runtime 从 bootstrap 开始运行；已完成 inference 用 hash/revision/checkpoint 验证后复用 | 已解决 |
 | V3 worker 在 6,700 行报没有 GPU | checkpoint 是否作废 | 报错发生在读取 checkpoint 后、加载模型前 | 切换 GPU 后从顶部重跑，自动从 6,701 继续 | 已解决 |
 | BAF base inference 第一条生成失败：`mm_token_type_ids` 未被模型使用 | T4 显存或权重加载是否失败 | 4-bit 权重完整加载且仅占约 3.06 GB；错误发生在 `generate()` 参数校验 | 纯文本 CausalLM 路径移除 processor 额外生成的多模态字段；T4 明确使用 FP16 | 已解决 |
+| Notebook 03 显示 160,479 个 train-OOF prompts，T4 单条 inference 运行近 5 小时 | 是否把所有数据都错误送进了 LLM | renderer 已严格过滤 `route_action == review`；正式 base inference 只有 32,451 条 validation review。真正瓶颈是 batch size 1；160,479 是训练候选池 | validation 与 train prompts 分离；train-OOF 在渲染前按标签平衡到约 8,000 条；三个系统统一使用 batch size 16（先 smoke）和独立输出路径 | 已解决代码路径，待 Colab smoke 验证吞吐/显存 |
+| 长时间 Base/SFT/GRPO 任务停止后无法确认是否恢复 | 子进程日志未明确显示进度，训练也没有调用 resume | 旧 inference 已写 partial JSONL，但 Notebook 没展示路径/行数；SFT/GRPO 原先调用裸 `trainer.train()` | 串流进度、速度、ETA、GPU peak；每 64 行 durable checkpoint；启动时打印 `START/RESUME`；SFT/GRPO 自动恢复最近 checkpoint | 已解决并增加中断行/contract 单元测试 |
 | pandas `fillna` FutureWarning | 是否导致指标异常 | 只是 object dtype 的未来 downcast 警告 | 显式转 nullable Boolean 后再 fill | 已解决 |
 | IEEE-CIS V0–V3 均未过 gate | 模型可能太小、数据语义弱、prompt 校准差 | reviewer AUC 接近随机，V3 等级分布坍缩，upstream 在同 cohort 有信号 | 不再在同一 prompt 上无止境微调；保留诊断结果，切换到语义明确 BAF | 已完成诊断，不是单一原因 |
 | Prompt 有空字段/不存在的业务证据 | inference 是否让模型自己生成金额和字段 | renderer 把 schema 中空字段直接暴露，且部分 engineered terminal 统计未进入 prompt | BAF 固定 prompt 仅渲染真实存在的 29 个字段，不让 LLM生成输入，不虚构 ID/history | 已解决 evidence contract |
@@ -204,6 +206,7 @@ composite FNR
 - label-free inference artifact 与 evaluator truth 的边界；
 - Colab runtime 重启和 checkpoint 恢复流程；
 - Qwen3.5 processor 与纯文本 CausalLM 的多模态参数兼容问题；
+- 仅对 upstream review cohort 构建/执行推理，并为 T4 增加一致的批量生成；
 - route index alignment bug；
 - allow/review/block 三路策略；
 - FPR、fraud allow rate 和 composite FNR 的指标定义；

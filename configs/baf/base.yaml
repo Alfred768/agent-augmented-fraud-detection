@@ -39,13 +39,15 @@ prompt:
 
 inference:
   model_id: Qwen/Qwen3.5-4B
+  batch_size: 16
   max_prompt_length: 2048
   max_new_tokens: 8
   load_in_4bit: true
   quantization_type: nf4
   double_quantization: true
   compute_dtype: float16
-  checkpoint_every: 100
+  checkpoint_every: 64
+  progress_every: 64
 
 promotion_gate:
   maximum_legitimate_application_decline_rate: 0.01

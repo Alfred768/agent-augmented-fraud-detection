@@ -209,6 +209,30 @@ def command_build_baf_prompts(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     applications = pd.read_parquet(args.data)
     predictions = pd.read_parquet(args.predictions)
+    if args.balance_ground_truth:
+        if set(args.splits) != {"train_oof"}:
+            raise ValueError("--balance-ground-truth requires --splits train_oof")
+        eligible = predictions.loc[
+            predictions["split"].eq("train_oof") & predictions["route_action"].eq("review"),
+            ["application_id"],
+        ].merge(
+            applications[["application_id", "is_fraud"]],
+            on="application_id",
+            how="left",
+            validate="one_to_one",
+        )
+        if eligible["is_fraud"].isna().any():
+            raise ValueError("Some train_oof review rows are missing canonical labels")
+        per_class = int(eligible["is_fraud"].value_counts().min())
+        sampled = pd.concat(
+            [
+                group.sample(per_class, random_state=2026)
+                for _, group in eligible.groupby("is_fraud")
+            ],
+            ignore_index=True,
+        ).sample(frac=1, random_state=2026)
+        selected_ids = set(sampled["application_id"])
+        predictions = predictions.loc[predictions["application_id"].isin(selected_ids)].copy()
     builder = BafApplicationPromptBuilder(
         prompt_version=str(config["prompt"]["version"]),
         target_input_tokens=int(config["prompt"]["target_input_tokens"]),
@@ -235,6 +259,7 @@ def command_build_baf_prompts(args: argparse.Namespace) -> None:
         "cohort_sha256": hashlib.sha256(
             "\n".join(record["application_id"] for record in records).encode("utf-8")
         ).hexdigest(),
+        "balanced_ground_truth": bool(args.balance_ground_truth),
     }
     manifest_path = output.with_suffix(".manifest.json")
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -1072,6 +1097,11 @@ def build_parser() -> argparse.ArgumentParser:
     baf_prompts.add_argument("--data", required=True)
     baf_prompts.add_argument("--predictions", required=True)
     baf_prompts.add_argument("--output", required=True)
+    baf_prompts.add_argument(
+        "--balance-ground-truth",
+        action="store_true",
+        help="Deterministically balance train_oof review prompts before rendering",
+    )
     baf_prompts.add_argument(
         "--splits",
         nargs="+",
