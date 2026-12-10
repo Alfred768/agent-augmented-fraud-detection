@@ -3,7 +3,8 @@
 ## Current main experiment — BAF account-opening review
 
 The current research track uses Feedzai BAF Base to test a calibrated LightGBM
-followed by selective Qwen3.5-4B review of the 10% lowest-confidence applications.
+followed by selective Qwen3.5-4B review of the 30% applications immediately below
+the upstream block threshold.
 It compares the frozen base reviewer with independent QLoRA SFT and QLoRA GRPO
 under one fixed prompt and a deterministic level-5 rejection policy.
 

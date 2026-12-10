@@ -23,7 +23,7 @@ upstream:
       reg_alpha: 0.0
 
 router:
-  target_review_rate: 0.10
+  target_review_rate: 0.30
   maximum_legitimate_decline_rate: 0.005
   diagnostic_review_rates: [0.10, 0.15, 0.20, 0.25, 0.30]
   diagnostic_legitimate_decline_budgets: [0.005, 0.01]

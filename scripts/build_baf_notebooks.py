@@ -56,6 +56,8 @@ REPO_URL = 'https://github.com/Alfred768/agent-augmented-fraud-detection.git'
 PROJECT_ROOT = Path('/content/agent-augmented-fraud-detection')
 DRIVE_ROOT = Path('/content/drive/MyDrive/fraud-detection-reproduction')
 BAF_ROOT = DRIVE_ROOT / 'baf'
+BAF_EXPERIMENT_ID = 'baf-v1-r30-b005'
+RUN_ROOT = BAF_ROOT / 'runs' / BAF_EXPERIMENT_ID
 
 if (PROJECT_ROOT / '.git').exists():
     subprocess.run(['git', '-C', str(PROJECT_ROOT), 'pull', '--ff-only'], check=True)
@@ -76,12 +78,15 @@ importlib.invalidate_caches()
 for relative in ['data/raw', 'data/canonical', 'upstream', 'prompts', 'base',
                  'sft', 'grpo', 'reports', 'manifests']:
     (BAF_ROOT / relative).mkdir(parents=True, exist_ok=True)
+for relative in ['prompts', 'base', 'sft', 'grpo', 'reports', 'manifests']:
+    (RUN_ROOT / relative).mkdir(parents=True, exist_ok=True)
 
 GIT_COMMIT = subprocess.check_output(
     ['git', '-C', str(PROJECT_ROOT), 'rev-parse', 'HEAD'], text=True
 ).strip()
 print('Commit:', GIT_COMMIT)
 print('Persistent BAF workspace:', BAF_ROOT)
+print('Experiment workspace:', RUN_ROOT)
 """
 
 
@@ -191,7 +196,7 @@ def build_upstream() -> dict[str, Any]:
                 """
                 # BAF 02 — Frozen LightGBM and review-capacity frontier
 
-                **Outcome:** the frozen `balanced_reference_raw` LightGBM, calibrated probabilities,
+                **Outcome:** the frozen `balanced_reference_raw_frozen` LightGBM, calibrated probabilities,
                 forward OOF scores, and a month-6 operating frontier across review capacity and
                 legitimate-decline budgets. Use CPU; a GPU does not reduce the main cost
                 meaningfully here.
@@ -203,8 +208,9 @@ def build_upstream() -> dict[str, Any]:
 
                 The upstream block policy may decline at most 0.5% of legitimate applications. The
                 remaining 0.5 percentage points of the final 1% gate are reserved for LLM review.
-                Diagnostic rows vary review capacity from 10% to 30% and also show the 1% upstream
-                boundary; they do not silently change the frozen primary policy.
+                The frozen primary policy routes 30% of applications to review. Diagnostic rows vary
+                review capacity from 10% to 30% and also show the 1% upstream boundary; they are
+                sensitivity analysis and do not silently change the primary policy.
                 """
             ),
             bootstrap("[dev]"),
@@ -318,7 +324,6 @@ def build_upstream() -> dict[str, Any]:
                     )
                 axes[0].set_title('Irrecoverable upstream fraud allow rate')
                 axes[0].set_ylabel('Fraud directly allowed (%)')
-                axes[0].legend()
 
                 primary_frontier = routing_frontier.loc[
                     routing_frontier.maximum_legitimate_decline_rate.eq(0.005)
@@ -336,10 +341,18 @@ def build_upstream() -> dict[str, Any]:
                     )
                 axes[1].set_title('Composite FNR under the primary 0.5% budget')
                 axes[1].set_ylabel('Composite false-negative rate (%)')
-                axes[1].legend()
                 for axis in axes:
+                    axis.axvline(
+                        30.0,
+                        color='black',
+                        linestyle='--',
+                        linewidth=1.2,
+                        alpha=0.75,
+                        label='Frozen primary review rate',
+                    )
                     axis.set_xlabel('Applications routed to review (%)')
                     axis.grid(alpha=0.2)
+                    axis.legend()
                 plt.tight_layout()
                 plt.show()
 
@@ -352,7 +365,7 @@ def build_upstream() -> dict[str, Any]:
                         'maximum_legitimate_decline_rate'
                     )
                 )
-                assert 0.08 <= validation.route_action.eq('review').mean() <= 0.12
+                assert 0.28 <= validation.route_action.eq('review').mean() <= 0.32
                 assert validation.route_action.eq('block').any()
                 routing = report['validation_routing']
                 assert routing['upstream_legitimate_decline_rate'] <= 0.005
@@ -365,16 +378,20 @@ def build_upstream() -> dict[str, Any]:
             markdown(
                 """
                 Scores at or above the calibrated threshold are terminal `block` decisions.
-                `review` is the approximately 10% immediately below that threshold by logit margin;
+                `review` is the approximately 30% immediately below that threshold by logit margin;
                 it is not a random sample. Test labels were not used to fit the model, calibrator,
                 threshold, or margin.
 
-                `fraud_allow_rate` is the irrecoverable upstream false-negative share. Use the
-                frontier to choose the smallest review rate whose best-case and 80%/90%-reviewer
-                scenarios make the final experiment meaningful. The primary policy remains at 10%
-                until that choice is explicitly recorded.
+                `fraud_allow_rate` is the irrecoverable upstream false-negative share. The primary
+                30% review policy was selected because, under the 0.5% upstream legitimate-decline
+                budget, it reduces this floor from 32.34% at 10% review to 10.07%, while preserving
+                the remaining 0.5 percentage points of the final gate for LLM false positives.
 
-                **Stop here:** do not run notebook 03 until the primary review rate is frozen.
+                **Artifact boundary:** rerunning this notebook changes the review cohort and its hash.
+                Do not reuse prompt or inference artifacts created from the earlier 10% cohort.
+
+                **Next:** after this notebook succeeds, run notebook 03 to freeze prompts for the new
+                30% cohort and perform base-model inference.
                 """
             ),
         ]
@@ -409,11 +426,11 @@ def build_base() -> dict[str, Any]:
 
                 CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
                 PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
-                PROMPTS = BAF_ROOT / 'prompts/review_prompts.jsonl'
+                PROMPTS = RUN_ROOT / 'prompts/review_prompts.jsonl'
                 CONFIG = PROJECT_ROOT / 'configs/baf/base.yaml'
                 MODEL_ID = 'Qwen/Qwen3.5-4B'
                 MODEL_REVISION = model_info(MODEL_ID).sha
-                (BAF_ROOT / 'manifests/model_revision.json').write_text(json.dumps({
+                (RUN_ROOT / 'manifests/model_revision.json').write_text(json.dumps({
                     'model_id': MODEL_ID, 'revision': MODEL_REVISION,
                     'repository_commit': GIT_COMMIT,
                 }, indent=2))
@@ -447,7 +464,7 @@ def build_base() -> dict[str, Any]:
             ),
             code(
                 """
-                BASE_OUTPUT = BAF_ROOT / 'base/validation.parquet'
+                BASE_OUTPUT = RUN_ROOT / 'base/validation.parquet'
                 subprocess.run(
                     [sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
                      '--model', MODEL_ID, '--revision', MODEL_REVISION,
@@ -462,7 +479,7 @@ def build_base() -> dict[str, Any]:
             ),
             code(
                 """
-                REPORT = BAF_ROOT / 'reports/validation_base.json'
+                REPORT = RUN_ROOT / 'reports/validation_base.json'
                 subprocess.run(
                     [sys.executable, '-m', 'fraud_detection.cli', 'score-baf-reviewers',
                      '--data', str(CANONICAL), '--predictions', str(PREDICTIONS),
@@ -518,13 +535,13 @@ def build_sft() -> dict[str, Any]:
 
                 assert torch.cuda.is_available(), 'Select a GPU runtime.'
                 print(torch.cuda.get_device_name(0))
-                PROMPTS = BAF_ROOT / 'prompts/review_prompts.jsonl'
+                PROMPTS = RUN_ROOT / 'prompts/review_prompts.jsonl'
                 MODEL_MANIFEST = json.loads(
-                    (BAF_ROOT / 'manifests/model_revision.json').read_text()
+                    (RUN_ROOT / 'manifests/model_revision.json').read_text()
                 )
                 MODEL_ID = MODEL_MANIFEST['model_id']
                 MODEL_REVISION = MODEL_MANIFEST['revision']
-                SFT_DIR = BAF_ROOT / 'sft'
+                SFT_DIR = RUN_ROOT / 'sft'
                 ADAPTER = SFT_DIR / 'adapter'
                 assert PROMPTS.exists(), 'Run BAF notebook 03 first.'
                 """
@@ -620,8 +637,8 @@ def build_sft() -> dict[str, Any]:
                 """
                 CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
                 PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
-                BASE_OUTPUT = BAF_ROOT / 'base/validation.parquet'
-                REPORT = BAF_ROOT / 'reports/validation_base_sft.json'
+                BASE_OUTPUT = RUN_ROOT / 'base/validation.parquet'
+                REPORT = RUN_ROOT / 'reports/validation_base_sft.json'
                 subprocess.run(
                     [sys.executable, '-m', 'fraud_detection.cli', 'score-baf-reviewers',
                      '--data', str(CANONICAL), '--predictions', str(PREDICTIONS),
@@ -677,13 +694,13 @@ def build_grpo() -> dict[str, Any]:
 
                 assert torch.cuda.is_available(), 'Select an L4 or A100 runtime.'
                 print(torch.cuda.get_device_name(0))
-                PROMPTS = BAF_ROOT / 'prompts/review_prompts.jsonl'
+                PROMPTS = RUN_ROOT / 'prompts/review_prompts.jsonl'
                 MODEL_MANIFEST = json.loads(
-                    (BAF_ROOT / 'manifests/model_revision.json').read_text()
+                    (RUN_ROOT / 'manifests/model_revision.json').read_text()
                 )
                 MODEL_ID = MODEL_MANIFEST['model_id']
                 MODEL_REVISION = MODEL_MANIFEST['revision']
-                GRPO_DIR = BAF_ROOT / 'grpo'
+                GRPO_DIR = RUN_ROOT / 'grpo'
                 ADAPTER = GRPO_DIR / 'adapter'
                 assert PROMPTS.exists(), 'Run BAF notebook 03 first.'
 
@@ -818,14 +835,14 @@ def build_evaluation() -> dict[str, Any]:
                 CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
                 PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
                 outputs = {
-                    'base': BAF_ROOT / 'base/validation.parquet',
-                    'sft': BAF_ROOT / 'sft/validation.parquet',
-                    'grpo': BAF_ROOT / 'grpo/validation.parquet',
+                    'base': RUN_ROOT / 'base/validation.parquet',
+                    'sft': RUN_ROOT / 'sft/validation.parquet',
+                    'grpo': RUN_ROOT / 'grpo/validation.parquet',
                 }
                 for name, path in outputs.items():
                     assert path.exists(), f'Missing {name}: {path}'
 
-                REPORT = BAF_ROOT / 'reports/validation_final.json'
+                REPORT = RUN_ROOT / 'reports/validation_final.json'
                 command = [sys.executable, '-m', 'fraud_detection.cli',
                            'score-baf-reviewers', '--data', str(CANONICAL),
                            '--predictions', str(PREDICTIONS), '--split', 'validation']
@@ -859,7 +876,7 @@ def build_evaluation() -> dict[str, Any]:
                 }
                 scorecard = pd.DataFrame(rows).T
                 display(scorecard)
-                scorecard.to_csv(BAF_ROOT / 'reports/validation_final.csv')
+                scorecard.to_csv(RUN_ROOT / 'reports/validation_final.csv')
                 """
             ),
             code(
