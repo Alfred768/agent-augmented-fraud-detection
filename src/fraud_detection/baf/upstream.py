@@ -52,7 +52,16 @@ def train_baf_upstream(
     months 0--4, calibrated on month 5, selected and routed on month 6, and evaluated
     on month 7.
     """
-    frame = engineer_baf_features(validate_baf(applications))
+    candidates = _candidate_configs(model_config)
+    validated = validate_baf(applications)
+    frame = (
+        engineer_baf_features(validated)
+        if any(
+            str(candidate.get("feature_set", "engineered")) == "engineered"
+            for candidate in candidates
+        )
+        else validated
+    )
     fit = frame.loc[frame["application_month"] <= 4]
     calibration = frame.loc[frame["application_month"] == 5]
     validation = frame.loc[frame["application_month"] == 6]
@@ -80,7 +89,6 @@ def train_baf_upstream(
             BafUncertaintyRouter,
         ]
     ] = []
-    candidates = _candidate_configs(model_config)
     for candidate_index, candidate_config in enumerate(candidates):
         print(
             f"Training BAF upstream candidate {candidate_index + 1}/{len(candidates)}: "
@@ -226,12 +234,15 @@ def train_baf_upstream(
             validation_predictions["upstream_score"],
             evaluation_router,
         ),
-        "validation_budget_frontier": _routing_frontier(
+        "validation_routing_frontier": _routing_frontier(
             validation_predictions,
-            target_review_rate=router_kwargs["target_review_rate"],
+            review_rates=router_config.get(
+                "diagnostic_review_rates",
+                [0.10, 0.15, 0.20, 0.25, 0.30],
+            ),
             budgets=router_config.get(
                 "diagnostic_legitimate_decline_budgets",
-                [0.0025, 0.005, 0.0075, 0.01],
+                [0.005, 0.01],
             ),
         ),
         "test_routing_without_labels": {
@@ -318,30 +329,43 @@ def _candidate_report(
 def _routing_frontier(
     predictions: pd.DataFrame,
     *,
-    target_review_rate: float,
+    review_rates: Any,
     budgets: Any,
 ) -> list[dict[str, Any]]:
+    if not isinstance(review_rates, list) or not review_rates:
+        raise ValueError("diagnostic_review_rates must be a non-empty list")
     if not isinstance(budgets, list) or not budgets:
         raise ValueError("diagnostic_legitimate_decline_budgets must be a non-empty list")
     frontier: list[dict[str, Any]] = []
     for raw_budget in budgets:
-        budget = float(raw_budget)
-        router = select_baf_uncertainty_router(
-            predictions["is_fraud"],
-            predictions["upstream_score"],
-            target_review_rate=target_review_rate,
-            maximum_legitimate_decline_rate=budget,
-        )
-        frontier.append(
-            {
-                "maximum_legitimate_decline_rate": budget,
-                **baf_routing_report(
-                    predictions["is_fraud"],
-                    predictions["upstream_score"],
-                    router,
-                ),
-            }
-        )
+        for raw_review_rate in review_rates:
+            budget = float(raw_budget)
+            review_rate = float(raw_review_rate)
+            router = select_baf_uncertainty_router(
+                predictions["is_fraud"],
+                predictions["upstream_score"],
+                target_review_rate=review_rate,
+                maximum_legitimate_decline_rate=budget,
+            )
+            routing = baf_routing_report(
+                predictions["is_fraud"],
+                predictions["upstream_score"],
+                router,
+            )
+            frontier.append(
+                {
+                    "target_review_rate": review_rate,
+                    "maximum_legitimate_decline_rate": budget,
+                    **routing,
+                    "composite_fnr_at_reviewer_recall_80pct": (
+                        routing["fraud_allow_rate"] + routing["fraud_review_coverage"] * 0.20
+                    ),
+                    "composite_fnr_at_reviewer_recall_90pct": (
+                        routing["fraud_allow_rate"] + routing["fraud_review_coverage"] * 0.10
+                    ),
+                    "best_case_composite_fnr": routing["fraud_allow_rate"],
+                }
+            )
     return frontier
 
 

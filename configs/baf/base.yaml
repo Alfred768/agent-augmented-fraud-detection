@@ -10,51 +10,7 @@ upstream:
   n_jobs: -1
   selection_coverage_tolerance: 0.0025
   candidates:
-    - name: unweighted_compact
-      feature_set: engineered
-      class_weight: null
-      max_iter: 500
-      learning_rate: 0.03
-      max_leaf_nodes: 31
-      min_child_samples: 100
-      max_bin: 255
-      colsample_bytree: 0.9
-      l2_regularization: 1.0
-      reg_alpha: 0.0
-    - name: unweighted_deeper
-      feature_set: engineered
-      class_weight: null
-      max_iter: 600
-      learning_rate: 0.025
-      max_leaf_nodes: 63
-      min_child_samples: 100
-      max_bin: 255
-      colsample_bytree: 0.9
-      l2_regularization: 2.0
-      reg_alpha: 0.25
-    - name: unweighted_smooth
-      feature_set: engineered
-      class_weight: null
-      max_iter: 800
-      learning_rate: 0.02
-      max_leaf_nodes: 31
-      min_child_samples: 200
-      max_bin: 127
-      colsample_bytree: 1.0
-      l2_regularization: 2.0
-      reg_alpha: 0.5
-    - name: balanced_reference_engineered
-      feature_set: engineered
-      class_weight: balanced
-      max_iter: 300
-      learning_rate: 0.03
-      max_leaf_nodes: 31
-      min_child_samples: 50
-      max_bin: 127
-      colsample_bytree: 0.8
-      l2_regularization: 1.0
-      reg_alpha: 0.0
-    - name: balanced_reference_raw
+    - name: balanced_reference_raw_frozen
       feature_set: raw
       class_weight: balanced
       max_iter: 300
@@ -69,7 +25,8 @@ upstream:
 router:
   target_review_rate: 0.10
   maximum_legitimate_decline_rate: 0.005
-  diagnostic_legitimate_decline_budgets: [0.0025, 0.005, 0.0075, 0.01]
+  diagnostic_review_rates: [0.10, 0.15, 0.20, 0.25, 0.30]
+  diagnostic_legitimate_decline_budgets: [0.005, 0.01]
   confidence_distance: one_sided_lower_logit_margin
 
 prompt:

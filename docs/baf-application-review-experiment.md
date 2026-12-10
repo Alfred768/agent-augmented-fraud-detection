@@ -62,23 +62,14 @@ The deterministic action policy is:
 | model and threshold/router selection | 6 |
 | one-time sealed evaluation | 7 |
 
-Five cost-controlled LightGBM candidates are compared on month 6 after measuring
-their forward-chaining OOF stability on months 2–5. Candidates within 0.25
-percentage points of the best month-6 fraud coverage by `block` + `review` are
-treated as operationally equivalent; average precision, OOF worst-month fraud
-coverage, and ROC-AUC then break the tie. This prevents a few-case coverage
-difference from overriding a materially stronger ranking model. Month 7 remains
-sealed. The candidate set contains unweighted models plus the previous balanced
-model as a reference.
-
-The candidate set includes a matched raw/engineered ablation. Engineered inputs are
-strictly row-local and available at application time: explicit missing-sentinel
-indicators, application month for the documented temporal dynamics, address and bank
-tenure ratios, short-versus-long velocity changes, financial-request ratios, contact
-validity summaries, and low-cardinality categorical crosses. No target encoding,
-label-derived aggregate, or future application is used. The original 29 fields remain
-unchanged for the fixed LLM prompt; engineered features affect only the traditional
-upstream model.
+The completed month-6 model ablation compared five cost-controlled LightGBM
+candidates after measuring forward-chaining OOF stability on months 2–5. The matched
+balanced raw/engineered comparison found lower fraud coverage, average precision,
+and ROC-AUC for the engineered candidate. The raw 29-field
+`balanced_reference_raw_frozen` model is therefore frozen as the upstream champion; the
+main configuration no longer repeats the failed candidates. The leakage-safe feature
+engineering implementation remains available as an experimental ablation, but it is
+not part of the frozen main model. Month 7 remains sealed.
 
 The LightGBM decision threshold maximizes fraud recall subject to at most 0.5%
 legitimate-application decline on the selection data. Applications at or above that
@@ -87,9 +78,11 @@ margin are routed to review; the remainder are allowed. The router is determinis
 it is not a random sample. Reserving only 0.5% for upstream blocks leaves the LLM up
 to the remaining 0.5 percentage points under the final 1% decline gate.
 
-Notebook 02 also reports a diagnostic budget frontier from 0.25% through 1%. This
-does not change the frozen 0.5% primary policy; it separates model-ranking limits
-from the effect of tightening the legitimate-decline budget.
+Notebook 02 reports a two-dimensional routing frontier for 10%, 15%, 20%, 25%, and
+30% review capacity under 0.5% and 1% upstream legitimate-decline budgets. It also
+shows composite-FNR scenarios for 80%, 90%, and perfect reviewer recall. This does
+not change the frozen 0.5% upstream budget or the provisional 10% review policy; the
+frontier is used to choose and record a new primary review rate before LLM inference.
 
 `train_oof` review rows are the only fine-tuning rows. They are class-balanced for
 SFT and GRPO training. Validation and test preserve natural prevalence.

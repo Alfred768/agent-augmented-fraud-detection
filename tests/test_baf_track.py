@@ -164,7 +164,15 @@ def test_baf_upstream_creates_temporal_oof_validation_and_test_predictions() -> 
         "small_unweighted",
         "small_balanced",
     }
-    assert len(result.report["validation_budget_frontier"]) == 4
+    frontier = result.report["validation_routing_frontier"]
+    assert len(frontier) == 10
+    assert {row["target_review_rate"] for row in frontier} == {0.10, 0.15, 0.20, 0.25, 0.30}
+    assert all(
+        row["best_case_composite_fnr"]
+        <= row["composite_fnr_at_reviewer_recall_90pct"]
+        <= row["composite_fnr_at_reviewer_recall_80pct"]
+        for row in frontier
+    )
     assert sum(
         item["gain_share"] for item in result.report["selected_feature_importance"]
     ) == pytest.approx(1.0)

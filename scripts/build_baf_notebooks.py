@@ -189,26 +189,22 @@ def build_upstream() -> dict[str, Any]:
         [
             markdown(
                 """
-                # BAF 02 — Select a calibrated LightGBM and build the 10% router
+                # BAF 02 — Frozen LightGBM and review-capacity frontier
 
-                **Outcome:** a cost-controlled temporal search over raw and engineered LightGBM
-                candidates, calibrated probabilities, forward OOF scores, a validation-selected
-                block threshold, and an exactly defined review cohort immediately below it. Use
-                CPU; a GPU does not reduce the main cost meaningfully here.
+                **Outcome:** the frozen `balanced_reference_raw` LightGBM, calibrated probabilities,
+                forward OOF scores, and a month-6 operating frontier across review capacity and
+                legitimate-decline budgets. Use CPU; a GPU does not reduce the main cost
+                meaningfully here.
 
                 Forward OOF months 2–5 measure temporal stability and supply later fine-tuning rows.
-                Every candidate is then fitted on months 0–4 and calibrated on month 5. Month 6
-                selects the model and router; month 7 remains sealed. Candidates within 0.25
-                percentage points of the best month-6 fraud coverage are treated as operationally
-                equivalent, then ranked by month-6 AP, OOF worst-month coverage, and ROC-AUC.
-
-                Engineered candidates add only decision-time, row-local evidence: explicit sentinel
-                flags, temporal index, tenure ratios, velocity changes, financial ratios, contact
-                consistency, and small categorical crosses. A matched raw/engineered pair makes the
-                feature contribution measurable without target encoding or future aggregation.
+                The model is fitted on months 0–4 and calibrated on month 5. The completed ablation
+                showed that engineered features did not improve month-6 coverage, AP, or ROC-AUC,
+                so the raw 29-field champion is now frozen. Month 7 remains sealed.
 
                 The upstream block policy may decline at most 0.5% of legitimate applications. The
                 remaining 0.5 percentage points of the final 1% gate are reserved for LLM review.
+                Diagnostic rows vary review capacity from 10% to 30% and also show the 1% upstream
+                boundary; they do not silently change the frozen primary policy.
                 """
             ),
             bootstrap("[dev]"),
@@ -290,15 +286,72 @@ def build_upstream() -> dict[str, Any]:
                                                            validation.upstream_score))
                 print('Validation AP:', average_precision_score(validation.is_fraud,
                                                                 validation.upstream_score))
-                budget_frontier = pd.DataFrame(report['validation_budget_frontier'])
-                display(budget_frontier[[
+                routing_frontier = pd.DataFrame(report['validation_routing_frontier']).sort_values(
+                    ['maximum_legitimate_decline_rate', 'target_review_rate']
+                )
+                frontier_columns = [
+                    'target_review_rate',
+                    'review_rate',
                     'maximum_legitimate_decline_rate',
                     'upstream_legitimate_decline_rate',
                     'fraud_block_recall',
                     'fraud_review_coverage',
                     'fraud_block_or_review_coverage',
                     'fraud_allow_rate',
-                ]].style.format('{:.4%}'))
+                    'composite_fnr_at_reviewer_recall_80pct',
+                    'composite_fnr_at_reviewer_recall_90pct',
+                    'best_case_composite_fnr',
+                ]
+                display(routing_frontier[frontier_columns].style.format('{:.4%}'))
+
+                import matplotlib.pyplot as plt
+
+                fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), sharex=True)
+                for budget, group in routing_frontier.groupby(
+                    'maximum_legitimate_decline_rate', sort=True
+                ):
+                    axes[0].plot(
+                        group.review_rate * 100,
+                        group.fraud_allow_rate * 100,
+                        marker='o',
+                        label=f'Upstream legit decline budget {budget:.2%}',
+                    )
+                axes[0].set_title('Irrecoverable upstream fraud allow rate')
+                axes[0].set_ylabel('Fraud directly allowed (%)')
+                axes[0].legend()
+
+                primary_frontier = routing_frontier.loc[
+                    routing_frontier.maximum_legitimate_decline_rate.eq(0.005)
+                ]
+                for column, label in {
+                    'best_case_composite_fnr': 'Perfect reviewer',
+                    'composite_fnr_at_reviewer_recall_90pct': 'Reviewer recall 90%',
+                    'composite_fnr_at_reviewer_recall_80pct': 'Reviewer recall 80%',
+                }.items():
+                    axes[1].plot(
+                        primary_frontier.review_rate * 100,
+                        primary_frontier[column] * 100,
+                        marker='o',
+                        label=label,
+                    )
+                axes[1].set_title('Composite FNR under the primary 0.5% budget')
+                axes[1].set_ylabel('Composite false-negative rate (%)')
+                axes[1].legend()
+                for axis in axes:
+                    axis.set_xlabel('Applications routed to review (%)')
+                    axis.grid(alpha=0.2)
+                plt.tight_layout()
+                plt.show()
+
+                assert set(routing_frontier.target_review_rate) == {
+                    0.10, 0.15, 0.20, 0.25, 0.30
+                }
+                assert all(
+                    group.sort_values('target_review_rate').fraud_allow_rate.is_monotonic_decreasing
+                    for _, group in routing_frontier.groupby(
+                        'maximum_legitimate_decline_rate'
+                    )
+                )
                 assert 0.08 <= validation.route_action.eq('review').mean() <= 0.12
                 assert validation.route_action.eq('block').any()
                 routing = report['validation_routing']
@@ -316,12 +369,12 @@ def build_upstream() -> dict[str, Any]:
                 it is not a random sample. Test labels were not used to fit the model, calibrator,
                 threshold, or margin.
 
-                Do not continue merely because ROC-AUC looks acceptable. Inspect
-                `fraud_allow_rate`: it is the irrecoverable upstream false-negative share. Continue
-                to notebook 03 only after accepting that operating point.
+                `fraud_allow_rate` is the irrecoverable upstream false-negative share. Use the
+                frontier to choose the smallest review rate whose best-case and 80%/90%-reviewer
+                scenarios make the final experiment meaningful. The primary policy remains at 10%
+                until that choice is explicitly recorded.
 
-                **Next:** after accepting the router, attach a T4 and run
-                `03_fixed_prompt_and_base.ipynb`.
+                **Stop here:** do not run notebook 03 until the primary review rate is frozen.
                 """
             ),
         ]
