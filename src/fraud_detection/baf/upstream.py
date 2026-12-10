@@ -49,27 +49,38 @@ def train_baf_upstream(
 ) -> BafUpstreamResult:
     """Fit a temporally honest LightGBM and create routed OOF/validation/test scores.
 
-    Months 2--5 receive forward-chaining OOF scores and select the model configuration.
-    The final model is fitted on months 0--4, calibrated on month 5, routed on month 6,
-    and evaluated on month 7.
+    Months 2--5 receive forward-chaining OOF scores. Candidate models are fitted on
+    months 0--4, calibrated on month 5, selected and routed on month 6, and evaluated
+    on month 7.
     """
     frame = validate_baf(applications)
+    fit = frame.loc[frame["application_month"] <= 4]
+    calibration = frame.loc[frame["application_month"] == 5]
+    validation = frame.loc[frame["application_month"] == 6]
+    test = frame.loc[frame["application_month"] == 7]
+    if any(part.empty for part in (fit, calibration, validation, test)):
+        raise ValueError("BAF requires non-empty months 0--7")
     router_kwargs = {
         "target_review_rate": float(router_config.get("target_review_rate", 0.10)),
         "maximum_legitimate_decline_rate": float(
             router_config.get("maximum_legitimate_decline_rate", 0.005)
         ),
     }
+    coverage_tolerance = float(model_config.get("selection_coverage_tolerance", 0.0025))
+    if not 0 <= coverage_tolerance < 1:
+        raise ValueError("selection_coverage_tolerance must be within [0, 1)")
     candidate_reports: list[dict[str, Any]] = []
-    selected: (
+    candidate_artifacts: list[
         tuple[
-            tuple[float, float, float, float, int],
+            int,
             dict[str, Any],
             pd.DataFrame,
             BafUncertaintyRouter,
+            CalibratedFraudModel,
+            pd.DataFrame,
+            BafUncertaintyRouter,
         ]
-        | None
-    ) = None
+    ] = []
     candidates = _candidate_configs(model_config)
     for candidate_index, candidate_config in enumerate(candidates):
         print(
@@ -83,46 +94,81 @@ def train_baf_upstream(
             oof_candidate["upstream_score"],
             **router_kwargs,
         )
-        candidate_report = _candidate_report(oof_candidate, candidate_router)
-        candidate_report["name"] = candidate_config["name"]
-        candidate_report["config"] = candidate_config
-        candidate_reports.append(candidate_report)
-        objective = (
-            candidate_report["fraud_block_or_review_coverage"],
-            candidate_report["worst_month_fraud_coverage"],
-            candidate_report["average_precision"],
-            candidate_report["roc_auc"],
-            -candidate_index,
+        oof_report = _candidate_report(oof_candidate, candidate_router)
+        candidate_model = _fit_calibrated(fit, calibration, candidate_config)
+        candidate_validation = _prediction_frame(
+            validation,
+            predict_fraud_probability(candidate_model, validation),
+            "validation",
         )
-        if selected is None or objective > selected[0]:
-            selected = (objective, candidate_config, oof_candidate, candidate_router)
+        candidate_evaluation_router = select_baf_uncertainty_router(
+            candidate_validation["is_fraud"],
+            candidate_validation["upstream_score"],
+            **router_kwargs,
+        )
+        validation_report = _candidate_report(
+            candidate_validation,
+            candidate_evaluation_router,
+        )
+        candidate_reports.append(
+            {
+                "name": candidate_config["name"],
+                "config": candidate_config,
+                "oof": oof_report,
+                "validation": validation_report,
+            }
+        )
+        candidate_artifacts.append(
+            (
+                candidate_index,
+                candidate_config,
+                oof_candidate,
+                candidate_router,
+                candidate_model,
+                candidate_validation,
+                candidate_evaluation_router,
+            )
+        )
 
-    if selected is None:
+    if not candidate_artifacts:
         raise ValueError("BAF upstream search produced no candidate models")
-    _, selected_config, oof_predictions, train_router = selected
-    print(f"Selected BAF upstream candidate: {selected_config['name']}", flush=True)
-
-    fit = frame.loc[frame["application_month"] <= 4]
-    calibration = frame.loc[frame["application_month"] == 5]
-    validation = frame.loc[frame["application_month"] == 6]
-    test = frame.loc[frame["application_month"] == 7]
-    if any(part.empty for part in (fit, calibration, validation, test)):
-        raise ValueError("BAF requires non-empty months 0--7")
-    final_model = _fit_calibrated(fit, calibration, selected_config)
-    validation_predictions = _prediction_frame(
-        validation,
-        predict_fraud_probability(final_model, validation),
-        "validation",
+    best_coverage = max(
+        report["validation"]["fraud_block_or_review_coverage"] for report in candidate_reports
     )
+    eligible_names = {
+        report["name"]
+        for report in candidate_reports
+        if report["validation"]["fraud_block_or_review_coverage"]
+        >= best_coverage - coverage_tolerance
+    }
+    for report in candidate_reports:
+        report["selection_eligible"] = report["name"] in eligible_names
+    reports_by_name = {report["name"]: report for report in candidate_reports}
+    selected = max(
+        (artifact for artifact in candidate_artifacts if artifact[1]["name"] in eligible_names),
+        key=lambda artifact: (
+            reports_by_name[artifact[1]["name"]]["validation"]["average_precision"],
+            reports_by_name[artifact[1]["name"]]["oof"]["worst_month_fraud_coverage"],
+            reports_by_name[artifact[1]["name"]]["validation"]["roc_auc"],
+            reports_by_name[artifact[1]["name"]]["oof"]["fraud_block_or_review_coverage"],
+            -artifact[0],
+        ),
+    )
+    (
+        _,
+        selected_config,
+        oof_predictions,
+        train_router,
+        final_model,
+        validation_predictions,
+        evaluation_router,
+    ) = selected
+    candidate_artifacts.clear()
+    print(f"Selected BAF upstream candidate: {selected_config['name']}", flush=True)
     test_predictions = _prediction_frame(
         test,
         predict_fraud_probability(final_model, test),
         "test",
-    )
-    evaluation_router = select_baf_uncertainty_router(
-        validation_predictions["is_fraud"],
-        validation_predictions["upstream_score"],
-        **router_kwargs,
     )
     oof_predictions["route_action"] = train_router.apply(oof_predictions["upstream_score"])
     validation_predictions["route_action"] = evaluation_router.apply(
@@ -149,12 +195,14 @@ def train_baf_upstream(
         "calibration_month": 5,
         "validation_month": 6,
         "test_month": 7,
-        "selection_protocol": "forward_oof_months_2_to_5",
+        "selection_protocol": "validation_month_6_with_forward_oof_stability",
+        "selection_coverage_tolerance": coverage_tolerance,
         "selection_objective": [
-            "fraud_block_or_review_coverage",
-            "worst_month_fraud_coverage",
-            "average_precision",
-            "roc_auc",
+            "validation_fraud_coverage_equivalence_band",
+            "validation_average_precision",
+            "oof_worst_month_fraud_coverage",
+            "validation_roc_auc",
+            "oof_fraud_block_or_review_coverage",
         ],
         "selected_upstream_config": selected_config,
         "candidate_selection": candidate_reports,
@@ -167,6 +215,14 @@ def train_baf_upstream(
             validation_predictions["is_fraud"],
             validation_predictions["upstream_score"],
             evaluation_router,
+        ),
+        "validation_budget_frontier": _routing_frontier(
+            validation_predictions,
+            target_review_rate=router_kwargs["target_review_rate"],
+            budgets=router_config.get(
+                "diagnostic_legitimate_decline_budgets",
+                [0.0025, 0.005, 0.0075, 0.01],
+            ),
         ),
         "test_routing_without_labels": {
             "route_counts": test_predictions["route_action"].value_counts().to_dict(),
@@ -183,7 +239,8 @@ def train_baf_upstream(
 
 
 def _candidate_configs(model_config: dict[str, Any]) -> list[dict[str, Any]]:
-    shared = {key: value for key, value in model_config.items() if key != "candidates"}
+    control_keys = {"candidates", "selection_coverage_tolerance"}
+    shared = {key: value for key, value in model_config.items() if key not in control_keys}
     declared = model_config.get("candidates")
     if declared is None:
         return [{"name": "configured_lightgbm", **shared}]
@@ -246,6 +303,36 @@ def _candidate_report(
         "monthly_fraud_coverage": monthly_coverage,
         "routing": routing,
     }
+
+
+def _routing_frontier(
+    predictions: pd.DataFrame,
+    *,
+    target_review_rate: float,
+    budgets: Any,
+) -> list[dict[str, Any]]:
+    if not isinstance(budgets, list) or not budgets:
+        raise ValueError("diagnostic_legitimate_decline_budgets must be a non-empty list")
+    frontier: list[dict[str, Any]] = []
+    for raw_budget in budgets:
+        budget = float(raw_budget)
+        router = select_baf_uncertainty_router(
+            predictions["is_fraud"],
+            predictions["upstream_score"],
+            target_review_rate=target_review_rate,
+            maximum_legitimate_decline_rate=budget,
+        )
+        frontier.append(
+            {
+                "maximum_legitimate_decline_rate": budget,
+                **baf_routing_report(
+                    predictions["is_fraud"],
+                    predictions["upstream_score"],
+                    router,
+                ),
+            }
+        )
+    return frontier
 
 
 def _fit_calibrated(

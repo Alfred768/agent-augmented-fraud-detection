@@ -196,10 +196,11 @@ def build_upstream() -> dict[str, Any]:
                 and an exactly defined review cohort immediately below it. Use CPU; a GPU does not
                 reduce the main cost meaningfully here.
 
-                Candidate selection uses only forward OOF months 2–5 and directly prioritizes fraud
-                coverage by `block` + `review`, then worst-month coverage, AP, and ROC-AUC. The final
-                fit uses months 0–4, calibration uses month 5, router selection uses month 6, and
-                month 7 remains sealed.
+                Forward OOF months 2–5 measure temporal stability and supply later fine-tuning rows.
+                Every candidate is then fitted on months 0–4 and calibrated on month 5. Month 6
+                selects the model and router; month 7 remains sealed. Candidates within 0.25
+                percentage points of the best month-6 fraud coverage are treated as operationally
+                equivalent, then ranked by month-6 AP, OOF worst-month coverage, and ROC-AUC.
 
                 The upstream block policy may decline at most 0.5% of legitimate applications. The
                 remaining 0.5 percentage points of the final 1% gate are reserved for LLM review.
@@ -229,26 +230,31 @@ def build_upstream() -> dict[str, Any]:
                 candidate_table = pd.DataFrame([
                     {
                         'candidate': item['name'],
-                        'fraud_block_or_review_coverage': item['fraud_block_or_review_coverage'],
-                        'fraud_allow_rate': item['fraud_allow_rate'],
-                        'worst_month_fraud_coverage': item['worst_month_fraud_coverage'],
-                        'average_precision': item['average_precision'],
-                        'roc_auc': item['roc_auc'],
-                        'upstream_legitimate_decline_rate': (
-                            item['routing']['upstream_legitimate_decline_rate']
+                        'eligible': item['selection_eligible'],
+                        'validation_fraud_coverage': (
+                            item['validation']['fraud_block_or_review_coverage']
                         ),
+                        'validation_fraud_allow_rate': item['validation']['fraud_allow_rate'],
+                        'validation_ap': item['validation']['average_precision'],
+                        'validation_roc_auc': item['validation']['roc_auc'],
+                        'oof_fraud_coverage': item['oof']['fraud_block_or_review_coverage'],
+                        'oof_worst_month_coverage': item['oof']['worst_month_fraud_coverage'],
+                        'oof_ap': item['oof']['average_precision'],
+                        'oof_roc_auc': item['oof']['roc_auc'],
                     }
                     for item in report['candidate_selection']
                 ]).sort_values(
-                    ['fraud_block_or_review_coverage', 'worst_month_fraud_coverage',
-                     'average_precision', 'roc_auc'],
+                    ['validation_fraud_coverage', 'validation_ap',
+                     'oof_worst_month_coverage', 'validation_roc_auc'],
                     ascending=False,
                 )
                 print('Selected candidate:', report['selected_upstream_config']['name'])
                 display(candidate_table.style.format('{:.4%}', subset=[
-                    'fraud_block_or_review_coverage', 'fraud_allow_rate',
-                    'worst_month_fraud_coverage', 'upstream_legitimate_decline_rate',
-                ]).format('{:.6f}', subset=['average_precision', 'roc_auc']))
+                    'validation_fraud_coverage', 'validation_fraud_allow_rate',
+                    'oof_fraud_coverage', 'oof_worst_month_coverage',
+                ]).format('{:.6f}', subset=[
+                    'validation_ap', 'validation_roc_auc', 'oof_ap', 'oof_roc_auc',
+                ]))
                 """
             ),
             code(
@@ -267,6 +273,15 @@ def build_upstream() -> dict[str, Any]:
                                                            validation.upstream_score))
                 print('Validation AP:', average_precision_score(validation.is_fraud,
                                                                 validation.upstream_score))
+                budget_frontier = pd.DataFrame(report['validation_budget_frontier'])
+                display(budget_frontier[[
+                    'maximum_legitimate_decline_rate',
+                    'upstream_legitimate_decline_rate',
+                    'fraud_block_recall',
+                    'fraud_review_coverage',
+                    'fraud_block_or_review_coverage',
+                    'fraud_allow_rate',
+                ]].style.format('{:.4%}'))
                 assert 0.08 <= validation.route_action.eq('review').mean() <= 0.12
                 assert validation.route_action.eq('block').any()
                 routing = report['validation_routing']

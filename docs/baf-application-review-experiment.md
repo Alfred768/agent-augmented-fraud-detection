@@ -56,18 +56,20 @@ The deterministic action policy is:
 
 | Purpose | BAF month(s) |
 |---|---:|
-| forward OOF model selection and review training | 2–5 |
+| forward OOF stability measurement and review training | 2–5 |
 | final LightGBM fit | 0–4 |
 | probability calibration | 5 |
-| threshold/router selection and validation | 6 |
+| model and threshold/router selection | 6 |
 | one-time sealed evaluation | 7 |
 
-Five cost-controlled LightGBM candidates are compared on forward-chaining OOF
-predictions from months 2–5. Selection prioritizes fraud coverage by `block` +
-`review`, then worst-month fraud coverage, average precision, and ROC-AUC. This
-keeps month 6 available for selecting the final router and reporting validation
-behavior, while month 7 remains sealed. The candidate set contains unweighted
-models plus the previous balanced model as a reference.
+Five cost-controlled LightGBM candidates are compared on month 6 after measuring
+their forward-chaining OOF stability on months 2–5. Candidates within 0.25
+percentage points of the best month-6 fraud coverage by `block` + `review` are
+treated as operationally equivalent; average precision, OOF worst-month fraud
+coverage, and ROC-AUC then break the tie. This prevents a few-case coverage
+difference from overriding a materially stronger ranking model. Month 7 remains
+sealed. The candidate set contains unweighted models plus the previous balanced
+model as a reference.
 
 The LightGBM decision threshold maximizes fraud recall subject to at most 0.5%
 legitimate-application decline on the selection data. Applications at or above that
@@ -75,6 +77,10 @@ threshold are terminal blocks. The 10% immediately below the threshold by logit
 margin are routed to review; the remainder are allowed. The router is deterministic;
 it is not a random sample. Reserving only 0.5% for upstream blocks leaves the LLM up
 to the remaining 0.5 percentage points under the final 1% decline gate.
+
+Notebook 02 also reports a diagnostic budget frontier from 0.25% through 1%. This
+does not change the frozen 0.5% primary policy; it separates model-ranking limits
+from the effect of tightening the legitimate-decline budget.
 
 `train_oof` review rows are the only fine-tuning rows. They are class-balanced for
 SFT and GRPO training. Validation and test preserve natural prevalence.

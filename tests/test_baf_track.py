@@ -134,6 +134,11 @@ def test_baf_upstream_creates_temporal_oof_validation_and_test_predictions() -> 
         "small_unweighted",
         "small_balanced",
     }
+    assert len(result.report["validation_budget_frontier"]) == 4
+    assert all(
+        {"oof", "validation", "selection_eligible"} <= set(candidate)
+        for candidate in result.report["candidate_selection"]
+    )
     assert result.report["validation_routing"]["fraud_block_or_review_coverage"] + result.report[
         "validation_routing"
     ]["fraud_allow_rate"] == pytest.approx(1.0)

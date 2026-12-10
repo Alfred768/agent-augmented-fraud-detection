@@ -8,6 +8,7 @@ upstream:
   model: lightgbm
   random_state: 2026
   n_jobs: -1
+  selection_coverage_tolerance: 0.0025
   candidates:
     - name: unweighted_compact
       class_weight: null
@@ -63,6 +64,7 @@ upstream:
 router:
   target_review_rate: 0.10
   maximum_legitimate_decline_rate: 0.005
+  diagnostic_legitimate_decline_budgets: [0.0025, 0.005, 0.0075, 0.01]
   confidence_distance: one_sided_lower_logit_margin
 
 prompt:
