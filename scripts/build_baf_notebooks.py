@@ -191,16 +191,21 @@ def build_upstream() -> dict[str, Any]:
                 """
                 # BAF 02 — Select a calibrated LightGBM and build the 10% router
 
-                **Outcome:** a cost-controlled temporal search over traditional LightGBM candidates,
-                calibrated probabilities, forward OOF scores, a validation-selected block threshold,
-                and an exactly defined review cohort immediately below it. Use CPU; a GPU does not
-                reduce the main cost meaningfully here.
+                **Outcome:** a cost-controlled temporal search over raw and engineered LightGBM
+                candidates, calibrated probabilities, forward OOF scores, a validation-selected
+                block threshold, and an exactly defined review cohort immediately below it. Use
+                CPU; a GPU does not reduce the main cost meaningfully here.
 
                 Forward OOF months 2–5 measure temporal stability and supply later fine-tuning rows.
                 Every candidate is then fitted on months 0–4 and calibrated on month 5. Month 6
                 selects the model and router; month 7 remains sealed. Candidates within 0.25
                 percentage points of the best month-6 fraud coverage are treated as operationally
                 equivalent, then ranked by month-6 AP, OOF worst-month coverage, and ROC-AUC.
+
+                Engineered candidates add only decision-time, row-local evidence: explicit sentinel
+                flags, temporal index, tenure ratios, velocity changes, financial ratios, contact
+                consistency, and small categorical crosses. A matched raw/engineered pair makes the
+                feature contribution measurable without target encoding or future aggregation.
 
                 The upstream block policy may decline at most 0.5% of legitimate applications. The
                 remaining 0.5 percentage points of the final 1% gate are reserved for LLM review.
@@ -230,6 +235,7 @@ def build_upstream() -> dict[str, Any]:
                 candidate_table = pd.DataFrame([
                     {
                         'candidate': item['name'],
+                        'feature_set': item['config'].get('feature_set', 'engineered'),
                         'eligible': item['selection_eligible'],
                         'validation_fraud_coverage': (
                             item['validation']['fraud_block_or_review_coverage']
@@ -249,12 +255,23 @@ def build_upstream() -> dict[str, Any]:
                     ascending=False,
                 )
                 print('Selected candidate:', report['selected_upstream_config']['name'])
+                print('Selected feature count:', len(report['selected_feature_columns']))
+                print('Engineered feature count:', (
+                    len(report['selected_feature_columns']) - len(report['raw_feature_columns'])
+                ))
                 display(candidate_table.style.format('{:.4%}', subset=[
                     'validation_fraud_coverage', 'validation_fraud_allow_rate',
                     'oof_fraud_coverage', 'oof_worst_month_coverage',
                 ]).format('{:.6f}', subset=[
                     'validation_ap', 'validation_roc_auc', 'oof_ap', 'oof_roc_auc',
                 ]))
+                importance = pd.DataFrame(report['selected_feature_importance']).head(20)
+                display(importance.style.format({'gain_share': '{:.2%}'}))
+                missing_rates = pd.Series(
+                    report['selected_feature_missing_rates'], name='missing_rate'
+                ).sort_values(ascending=False)
+                if not missing_rates.empty:
+                    display(missing_rates.to_frame().style.format('{:.2%}'))
                 """
             ),
             code(

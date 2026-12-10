@@ -71,6 +71,15 @@ difference from overriding a materially stronger ranking model. Month 7 remains
 sealed. The candidate set contains unweighted models plus the previous balanced
 model as a reference.
 
+The candidate set includes a matched raw/engineered ablation. Engineered inputs are
+strictly row-local and available at application time: explicit missing-sentinel
+indicators, application month for the documented temporal dynamics, address and bank
+tenure ratios, short-versus-long velocity changes, financial-request ratios, contact
+validity summaries, and low-cardinality categorical crosses. No target encoding,
+label-derived aggregate, or future application is used. The original 29 fields remain
+unchanged for the fixed LLM prompt; engineered features affect only the traditional
+upstream model.
+
 The LightGBM decision threshold maximizes fraud recall subject to at most 0.5%
 legitimate-application decline on the selection data. Applications at or above that
 threshold are terminal blocks. The 10% immediately below the threshold by logit

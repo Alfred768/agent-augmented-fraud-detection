@@ -8,10 +8,15 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from fraud_detection.baf.data import (
-    BAF_CATEGORICAL_FEATURES,
     BAF_MODEL_FEATURES,
-    BAF_NUMERIC_FEATURES,
     validate_baf,
+)
+from fraud_detection.baf.features import (
+    BAF_ENGINEERED_CATEGORICAL_FEATURES,
+    BAF_ENGINEERED_FEATURE_COLUMNS,
+    BAF_ENGINEERED_NUMERIC_FEATURES,
+    BAF_RAW_FEATURE_COLUMNS,
+    engineer_baf_features,
 )
 from fraud_detection.baf.routing import (
     BafUncertaintyRouter,
@@ -20,15 +25,9 @@ from fraud_detection.baf.routing import (
 )
 from fraud_detection.models.traditional import (
     CalibratedFraudModel,
-    FeatureColumns,
     build_baseline_pipeline,
     fit_platt_calibrator,
     predict_fraud_probability,
-)
-
-BAF_FEATURE_COLUMNS = FeatureColumns(
-    numeric=BAF_NUMERIC_FEATURES,
-    categorical=BAF_CATEGORICAL_FEATURES,
 )
 
 
@@ -53,7 +52,7 @@ def train_baf_upstream(
     months 0--4, calibrated on month 5, selected and routed on month 6, and evaluated
     on month 7.
     """
-    frame = validate_baf(applications)
+    frame = engineer_baf_features(validate_baf(applications))
     fit = frame.loc[frame["application_month"] <= 4]
     calibration = frame.loc[frame["application_month"] == 5]
     validation = frame.loc[frame["application_month"] == 6]
@@ -190,7 +189,18 @@ def train_baf_upstream(
         )
     )
     report = {
-        "feature_columns": list(BAF_MODEL_FEATURES),
+        "raw_feature_columns": list(BAF_MODEL_FEATURES),
+        "engineered_feature_columns": [
+            *BAF_ENGINEERED_NUMERIC_FEATURES,
+            *BAF_ENGINEERED_CATEGORICAL_FEATURES,
+        ],
+        "selected_feature_columns": final_model.features.all,
+        "selected_feature_missing_rates": {
+            column: float(frame[column].isna().mean())
+            for column in final_model.features.numeric
+            if frame[column].isna().any()
+        },
+        "selected_feature_importance": _lightgbm_feature_importance(final_model),
         "fit_months": [0, 1, 2, 3, 4],
         "calibration_month": 5,
         "validation_month": 6,
@@ -335,6 +345,27 @@ def _routing_frontier(
     return frontier
 
 
+def _lightgbm_feature_importance(model: CalibratedFraudModel) -> list[dict[str, Any]]:
+    classifier = model.estimator.named_steps["classifier"]
+    gains = np.asarray(classifier.booster_.feature_importance(importance_type="gain"), dtype=float)
+    if len(gains) != len(model.features.all):
+        raise RuntimeError(
+            "LightGBM feature importance does not match the selected feature contract"
+        )
+    total = float(gains.sum())
+    normalized = gains / total if total > 0 else np.zeros_like(gains)
+    engineered = set(BAF_ENGINEERED_NUMERIC_FEATURES) | set(BAF_ENGINEERED_CATEGORICAL_FEATURES)
+    records = [
+        {
+            "feature": name,
+            "kind": "engineered" if name in engineered else "raw",
+            "gain_share": float(share),
+        }
+        for name, share in zip(model.features.all, normalized, strict=True)
+    ]
+    return sorted(records, key=lambda record: (-record["gain_share"], record["feature"]))
+
+
 def _fit_calibrated(
     fit: pd.DataFrame,
     calibration: pd.DataFrame,
@@ -345,6 +376,13 @@ def _fit_calibrated(
     class_weight = config.get("class_weight", "balanced")
     if class_weight in {"none", "null"}:
         class_weight = None
+    feature_set = str(config.get("feature_set", "engineered"))
+    if feature_set == "raw":
+        features = BAF_RAW_FEATURE_COLUMNS
+    elif feature_set == "engineered":
+        features = BAF_ENGINEERED_FEATURE_COLUMNS
+    else:
+        raise ValueError("BAF feature_set must be 'raw' or 'engineered'")
     model = build_baseline_pipeline(
         candidate_name="lightgbm",
         random_state=int(config.get("random_state", 2026)),
@@ -360,15 +398,15 @@ def _fit_calibrated(
         lightgbm_subsample=float(config.get("subsample", 1.0)),
         lightgbm_subsample_freq=int(config.get("subsample_freq", 0)),
         lightgbm_reg_alpha=float(config.get("reg_alpha", 0.0)),
-        features=BAF_FEATURE_COLUMNS,
+        features=features,
     )
-    categorical_indices = list(range(len(BAF_NUMERIC_FEATURES), len(BAF_MODEL_FEATURES)))
+    categorical_indices = list(range(len(features.numeric), len(features.all)))
     model.fit(
-        fit[list(BAF_MODEL_FEATURES)],
+        fit[features.all],
         fit["is_fraud"],
         classifier__categorical_feature=categorical_indices,
     )
-    return fit_platt_calibrator(model, calibration, features=BAF_FEATURE_COLUMNS)
+    return fit_platt_calibrator(model, calibration, features=features)
 
 
 def _prediction_frame(

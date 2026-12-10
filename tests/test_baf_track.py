@@ -12,6 +12,12 @@ from fraud_detection.baf.data import (
     canonicalize_baf,
 )
 from fraud_detection.baf.evaluation import evaluate_baf_reviewer
+from fraud_detection.baf.features import (
+    BAF_ENGINEERED_CATEGORICAL_FEATURES,
+    BAF_ENGINEERED_FEATURE_COLUMNS,
+    BAF_ENGINEERED_NUMERIC_FEATURES,
+    engineer_baf_features,
+)
 from fraud_detection.baf.prompt import (
     BAF_MODEL_FEATURES,
     BafApplicationPromptBuilder,
@@ -58,6 +64,28 @@ def test_baf_canonicalization_drops_target_metadata_from_features() -> None:
     assert "month" not in canonical
     assert "fraud_bool" not in canonical
     assert set(BAF_MODEL_FEATURES) <= set(canonical)
+
+
+def test_baf_feature_engineering_is_row_local_and_missing_aware() -> None:
+    canonical = canonicalize_baf(_raw_baf())
+    engineered = engineer_baf_features(canonical)
+    assert set(BAF_ENGINEERED_NUMERIC_FEATURES) <= set(engineered)
+    assert set(BAF_ENGINEERED_CATEGORICAL_FEATURES) <= set(engineered)
+    assert set(BAF_ENGINEERED_FEATURE_COLUMNS.all) <= set(engineered)
+    first = engineered.loc[engineered["application_id"].eq("baf_base_0")].iloc[0]
+    assert first["missing_feature_count"] == 3
+    assert first["previous_address_missing"] == 1
+    assert first["intended_balance_missing"] == 1
+    assert first["device_emails_missing"] == 1
+    assert first["application_month_index"] == first["application_month"]
+
+    relabeled = canonical.copy()
+    relabeled["is_fraud"] = 1 - relabeled["is_fraud"]
+    relabeled_features = engineer_baf_features(relabeled)
+    pd.testing.assert_frame_equal(
+        engineered[BAF_ENGINEERED_FEATURE_COLUMNS.all],
+        relabeled_features[BAF_ENGINEERED_FEATURE_COLUMNS.all],
+    )
 
 
 def test_fixed_baf_prompt_has_stable_schema_and_explicit_missing_values() -> None:
@@ -112,11 +140,13 @@ def test_baf_upstream_creates_temporal_oof_validation_and_test_predictions() -> 
             "candidates": [
                 {
                     "name": "small_unweighted",
+                    "feature_set": "engineered",
                     "class_weight": None,
                     "max_iter": 5,
                 },
                 {
                     "name": "small_balanced",
+                    "feature_set": "raw",
                     "class_weight": "balanced",
                     "max_iter": 5,
                 },
@@ -135,6 +165,9 @@ def test_baf_upstream_creates_temporal_oof_validation_and_test_predictions() -> 
         "small_balanced",
     }
     assert len(result.report["validation_budget_frontier"]) == 4
+    assert sum(
+        item["gain_share"] for item in result.report["selected_feature_importance"]
+    ) == pytest.approx(1.0)
     assert all(
         {"oof", "validation", "selection_eligible"} <= set(candidate)
         for candidate in result.report["candidate_selection"]
