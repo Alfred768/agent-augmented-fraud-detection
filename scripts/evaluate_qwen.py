@@ -177,13 +177,19 @@ def main() -> None:
 
     if not torch.cuda.is_available():
         raise RuntimeError("This evaluator is intended for a Colab GPU runtime")
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     device = torch.cuda.get_device_properties(0)
+    compute_capability = torch.cuda.get_device_capability(0)
+    dtype = (
+        torch.bfloat16
+        if compute_capability[0] >= 8 and torch.cuda.is_bf16_supported()
+        else torch.float16
+    )
     print(
         json.dumps(
             {
                 "gpu": device.name,
                 "gpu_memory_gib": round(device.total_memory / 1024**3, 2),
+                "compute_capability": ".".join(map(str, compute_capability)),
                 "dtype": str(dtype),
                 "load_in_4bit": bool(args.load_in_4bit),
                 "language_model_only": bool(args.language_model_only),
@@ -214,9 +220,11 @@ def main() -> None:
     )
     load_errors: list[str] = []
     model = None
+    loaded_as_causal_lm = False
     for model_class in model_classes:
         try:
             model = model_class.from_pretrained(args.model, **load_options).eval()
+            loaded_as_causal_lm = model_class is AutoModelForCausalLM
             break
         except (KeyError, TypeError, ValueError) as exc:
             load_errors.append(f"{model_class.__name__}: {exc}")
@@ -243,6 +251,10 @@ def main() -> None:
                 return_tensors="pt",
                 enable_thinking=False,
             ).to(model.device)
+            # Qwen3.5's shared processor emits this multimodal-only key even for a
+            # text-only prompt. AutoModelForCausalLM correctly rejects it as unused.
+            if loaded_as_causal_lm:
+                inputs.pop("mm_token_type_ids", None)
             if inputs["input_ids"].shape[1] > args.max_prompt_length:
                 raise ValueError(
                     f"Prompt {row[id_field]} has {inputs['input_ids'].shape[1]} tokens; "
