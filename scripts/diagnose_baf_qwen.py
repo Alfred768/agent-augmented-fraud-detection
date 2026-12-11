@@ -51,6 +51,53 @@ def parse_json_object(text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def prompt_token_count(processor: Any, messages: list[dict[str, str]]) -> int:
+    inputs = processor.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=True,
+        return_dict=True,
+        return_tensors="pt",
+        enable_thinking=False,
+    )
+    return int(inputs["attention_mask"].sum())
+
+
+def audit_prompt_lengths(
+    processor: Any,
+    records: list[dict[str, Any]],
+    *,
+    max_input_tokens: int,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for record in records:
+        for prompt_kind in ("decision_messages", "explanation_messages"):
+            rows.append(
+                {
+                    "application_id": str(record["application_id"]),
+                    "prompt_kind": prompt_kind,
+                    "tokens": prompt_token_count(processor, record[prompt_kind]),
+                }
+            )
+    frame = pd.DataFrame(rows)
+    longest = frame.nlargest(5, "tokens")
+    summary = {
+        "prompts": len(frame),
+        "min_tokens": int(frame["tokens"].min()),
+        "p50_tokens": int(frame["tokens"].quantile(0.50)),
+        "p95_tokens": int(frame["tokens"].quantile(0.95)),
+        "max_tokens": int(frame["tokens"].max()),
+        "max_input_tokens": int(max_input_tokens),
+    }
+    if summary["max_tokens"] > max_input_tokens:
+        examples = longest.to_dict("records")
+        raise ValueError(
+            "Diagnostic prompt token audit failed before model loading: "
+            f"{json.dumps(summary)}; longest={json.dumps(examples)}"
+        )
+    return summary
+
+
 def generate_response(
     model: Any,
     processor: Any,
@@ -151,8 +198,8 @@ def validate_explanation(
             allowed.add(public_name)
             allowed.add(source_field)
             value = group.get(public_name, {}) if isinstance(group, dict) else {}
-            if isinstance(value, dict) and value.get("anonymous_code"):
-                anonymous_values.add(str(value.get("value")))
+            if isinstance(value, dict) and value.get("anon"):
+                anonymous_values.add(str(value.get("v")))
     cited = extract_cited_fields(explanation)
     invalid = sorted(set(cited) - allowed)
     text = json.dumps(explanation, ensure_ascii=False).lower()
@@ -261,6 +308,12 @@ def main() -> None:
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
+    token_audit = audit_prompt_lengths(
+        processor,
+        records,
+        max_input_tokens=args.max_input_tokens,
+    )
+    print(json.dumps({"prompt_token_audit": token_audit}), flush=True)
     load_options: dict[str, Any] = {
         "revision": args.revision,
         "dtype": dtype,

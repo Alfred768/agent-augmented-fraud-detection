@@ -338,6 +338,11 @@ def command_build_baf_diagnostic_prompts(args: argparse.Namespace) -> None:
         "per_label_per_quantile": int(args.per_label_per_quantile),
         "seed": int(args.seed),
         "profile_sha256": profile["profile_sha256"],
+        "prompt_version": records[0]["prompt_version"],
+        "estimated_prompt_tokens": {
+            "min": min(record["approximate_tokens"] for record in records),
+            "max": max(record["approximate_tokens"] for record in records),
+        },
         "prompt_sha256": _sha256(output),
     }
     manifest_path = output.with_suffix(".manifest.json")

@@ -81,6 +81,7 @@ BAF 也有明确限制：它是隐私保护的合成数据，缺少可连接的�
 | pandas `fillna` FutureWarning | 是否导致指标异常 | 只是 object dtype 的未来 downcast 警告 | 显式转 nullable Boolean 后再 fill | 已解决 |
 | IEEE-CIS V0–V3 均未过 gate | 模型可能太小、数据语义弱、prompt 校准差 | reviewer AUC 接近随机，V3 等级分布坍缩，upstream 在同 cohort 有信号 | 不再在同一 prompt 上无止境微调；保留诊断结果，切换到语义明确 BAF | 已完成诊断，不是单一原因 |
 | BAF v1 Base reviewer AUC `0.4697`，AP 低于 cohort prevalence | 可能是标签方向、评估实现、数据无信号或 4-bit/T4 问题 | 代码确认 Level 5 与 `is_fraud=1` 方向正确；反转 AUC 也只有 `0.5303`；同字段 LightGBM AUC `0.8922`；prompt 约 607 tokens 且 parse 100% | 把结论限定为“Base LLM 没学会字段取值与风险的映射并严重失准”，不归因于单一硬件、解析或数据问题 | 已完成因果收缩 |
+| 03a 第一条 prompt 实际为 `3,132` tokens，超过 2,048 上限 | T4 显存不足或模型加载失败 | 权重已成功加载，异常发生在首条生成前；原渲染器按字符数÷3.5估算，对 JSON 标点和短 key 严重低估；保存行数为 0 | 统计上下文改为紧凑单层 schema、数值限制为 6 位有效数字；保守字符估算改为÷2+128；使用真实 Qwen tokenizer 在加载 4B 权重前审计全部 decision/explanation prompts；写入独立 compact-v2 artifact 目录 | 已修复代码，待 Colab tokenizer preflight 验证 |
 | 21,911/32,451 个 review 被判 Level 5，Level 3 为 0 | 模型可能只是更积极地抓 fraud | Level-5 precision 约 `2.93%`，低于 review cohort fraud prevalence `3.28%`；复合正常误拒率 `20.43%` | 停止全量 SFT/GRPO；先诊断等级坍缩、字段依赖与 counterevidence 使用 | v1 已冻结为负基线，诊断待 Colab |
 | `BA`、`CA` 等名称有字段语义但代码值不可解释 | 大模型也许知道缩写，可以直接补充现实含义 | Feedzai datasheet 将 payment/employment/housing 值标为 anonymized categories，没有公开映射 | 明确标记 anonymous code；禁止猜字母含义；只提供 train-only count/rate/lift 统计画像 | 已解决虚假语义风险 |
 | 只看 `RISK_LEVEL: N` 无法知道模型依赖什么 | 让模型输出自由推理即可成为 white box | 自由文本解释可能是事后合理化，不能证明内部决策机制 | 建立 gray-box 三角验证：精确等级候选 likelihood + 结构化证据声明 + group/field perturbation | 已实现代码，待 GPU 输出 |

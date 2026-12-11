@@ -101,11 +101,13 @@ def test_diagnostic_prompts_hide_labels_and_include_train_reference_context() ->
     )
     assert "ground_truth" not in visible
     assert "is_fraud" not in visible
-    assert "anonymous codes have no literal meaning" in visible
+    assert "marked anon have no published literal meaning" in visible
     assert first["approximate_tokens"] <= 2048
     housing = first["payload"]["applicant_profile"]["housing_status"]
-    assert housing["anonymous_code"] is True
-    assert "rate" in housing["ctx"]
+    assert housing["anon"] is True
+    assert "rate" in housing
+    assert "meaning" not in housing
+    assert "reference_fields" not in visible
 
 
 def test_prompt_builder_rejects_modified_profile_and_perturbations_are_scoped() -> None:
@@ -128,6 +130,13 @@ def test_prompt_builder_rejects_modified_profile_and_perturbations_are_scoped() 
         "reference:credit_risk_score",
         "reference:device_os",
     }
+    housing_perturbation = next(
+        item for item in perturbations if item["perturbation"] == "reference:housing_status"
+    )
+    replacement_payload = json.loads(housing_perturbation["decision_messages"][-1]["content"])
+    assert replacement_payload["applicant_profile"]["housing_status"] == record[
+        "reference_fields"
+    ]["applicant_profile"]["housing_status"]
 
 
 def test_approved_semantic_prompt_is_separate_from_diagnostic_output_contract() -> None:

@@ -628,7 +628,7 @@ def build_white_box_diagnostic() -> dict[str, Any]:
 
                 CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
                 PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
-                DIAGNOSTIC_ROOT = RUN_ROOT / 'diagnostics/semantic-profile-v1'
+                DIAGNOSTIC_ROOT = RUN_ROOT / 'diagnostics/semantic-profile-v1-compact-v2'
                 DIAGNOSTIC_ROOT.mkdir(parents=True, exist_ok=True)
                 PROFILE = DIAGNOSTIC_ROOT / 'train_oof_semantic_profile.json'
                 DIAGNOSTIC_PROMPTS = DIAGNOSTIC_ROOT / 'validation_diagnostic_100.jsonl'
@@ -709,6 +709,10 @@ def build_white_box_diagnostic() -> dict[str, Any]:
                         .size().rename('rows').unstack())
                 assert len(diagnostic_frame) == 100
                 assert diagnostic_frame.approximate_tokens.max() <= 2048
+                print('Diagnostic prompt version:', diagnostic_frame.prompt_version.unique())
+                print('Conservative estimated token range:',
+                      int(diagnostic_frame.approximate_tokens.min()), 'to',
+                      int(diagnostic_frame.approximate_tokens.max()))
                 sample = diagnostic_records[0]
                 assert 'ground_truth' not in json.dumps(sample['decision_messages'])
                 print(sample['decision_messages'][0]['content'])
@@ -719,8 +723,11 @@ def build_white_box_diagnostic() -> dict[str, Any]:
                 """
                 ## 3. Run bounded diagnostic inference
 
-                The runner checkpoints every five applications, prints progress/GPU memory, and
-                resumes only when model, revision, prompt hash, and row order still match.
+                Before loading the 4B weights, the runner tokenizes all 200 decision/explanation
+                prompts with the real Qwen tokenizer and refuses any prompt above 2,048 tokens.
+                It then checkpoints every five applications, prints progress/GPU memory, and
+                resumes only when model, revision, prompt hash, and row order still match. The
+                compact-v2 directory is intentionally separate from the failed oversized v1 run.
                 """
             ),
             code(

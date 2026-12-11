@@ -19,9 +19,19 @@ from fraud_detection.baf.prompt import (
     _render_value,
 )
 
-BAF_DIAGNOSTIC_VERSION = "baf-semantic-profile-diagnostic-v1"
+BAF_DIAGNOSTIC_VERSION = "baf-semantic-profile-diagnostic-v2"
 BAF_SEMANTIC_PROMPT_VERSION = "baf-application-review-v2"
 BAF_SEMANTIC_PROFILE_VERSION = "baf-semantic-profile-v1"
+
+_DIAGNOSTIC_PAYLOAD_SCHEMA_VERSION = "compact-stat-context-v1"
+_STAT_LEGEND = {
+    "v": "observed value",
+    "pct": "percentile in earlier train-review rows",
+    "n": "earlier train-review rows with this category",
+    "rate": "smoothed fraud rate in its earlier train-review bin/category",
+    "lift": "rate divided by earlier train-review base rate",
+    "anon": "category code is anonymized; do not infer a literal meaning",
+}
 
 _ANONYMIZED_CATEGORICAL_FIELDS = frozenset(
     {"payment_type", "employment_status", "housing_status"}
@@ -70,7 +80,7 @@ _FIELD_DEFINITIONS: dict[str, tuple[str, str]] = {
 
 _DIAGNOSTIC_SYSTEM = """Review bank-account-application fraud using only supplied evidence.
 Training context comes from earlier train-OOF review data: it is associational, not causal or ground
-truth. Values marked anonymous_code have no published literal meaning; never invent one for BA, CA,
+truth. Values marked anon have no published literal meaning; never invent one for BA, CA,
 or similar codes. Treat upstream probability as a prior, not a verdict. Require multiple supporting
 signals for high risk. Missing evidence alone is not fraud.
 
@@ -96,6 +106,7 @@ class BafDiagnosticPromptPackage:
     decision_messages: list[dict[str, str]]
     explanation_messages: list[dict[str, str]]
     payload: dict[str, Any]
+    reference_fields: dict[str, dict[str, dict[str, Any]]]
     prompt_version: str
     profile_sha256: str
     template_sha256: str
@@ -288,7 +299,15 @@ class BafDiagnosticPromptBuilder:
         self.profile = dict(profile)
         self.profile_sha256 = expected_hash
         self.target_input_tokens = int(target_input_tokens)
-        template = _DIAGNOSTIC_SYSTEM + _EXPLANATION_SYSTEM + expected_hash
+        schema = json.dumps(
+            {
+                "payload_schema": _DIAGNOSTIC_PAYLOAD_SCHEMA_VERSION,
+                "stat_legend": _STAT_LEGEND,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        template = _DIAGNOSTIC_SYSTEM + _EXPLANATION_SYSTEM + schema + expected_hash
         self.template_sha256 = hashlib.sha256(template.encode("utf-8")).hexdigest()
 
     def build(
@@ -299,23 +318,29 @@ class BafDiagnosticPromptBuilder:
             raise ValueError("upstream_score must be finite and within [0, 1]")
         payload: dict[str, Any] = {
             "upstream_context": {
-                "fraud_probability": score,
-                "meaning": "Calibrated upstream prior; not ground truth.",
+                "fraud_probability": _compact_number(score),
+                "use": "prior_only",
             },
-            "training_reference": {
+            "train_review_reference": {
                 "rows": self.profile["rows"],
-                "base_fraud_rate": self.profile["base_fraud_rate"],
-                "warning": "Train-only association; anonymous codes have no literal meaning.",
+                "base_fraud_rate": _compact_number(self.profile["base_fraud_rate"]),
             },
+            "stat_legend": _STAT_LEGEND,
         }
+        reference_fields: dict[str, dict[str, dict[str, Any]]] = {}
         for group_name, group_fields in BAF_PROMPT_GROUPS:
             payload[group_name] = {}
+            reference_fields[group_name] = {}
             for public_name, source_field in group_fields:
                 rendered = _render_value(source_field, application[source_field])
-                payload[group_name][public_name] = {
-                    "value": rendered,
-                    **_field_context(source_field, rendered, self.profile),
-                }
+                payload[group_name][public_name] = _compact_field_context(
+                    source_field, rendered, self.profile
+                )
+                reference_value = self.profile["fields"][source_field]["reference_value"]
+                rendered_reference = _render_value(source_field, reference_value)
+                reference_fields[group_name][public_name] = _compact_field_context(
+                    source_field, rendered_reference, self.profile
+                )
         content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         decision = [
             {"role": "system", "content": _DIAGNOSTIC_SYSTEM},
@@ -332,9 +357,9 @@ class BafDiagnosticPromptBuilder:
                     sum(len(message["content"]) for message in decision),
                     sum(len(message["content"]) for message in explanation),
                 )
-                / 3.5
+                / 2.0
             ),
-        )
+        ) + 128
         if approximate_tokens > self.target_input_tokens:
             raise ValueError(
                 f"Diagnostic prompt is approximately {approximate_tokens} tokens; "
@@ -344,6 +369,7 @@ class BafDiagnosticPromptBuilder:
             decision_messages=decision,
             explanation_messages=explanation,
             payload=payload,
+            reference_fields=reference_fields,
             prompt_version=BAF_DIAGNOSTIC_VERSION,
             profile_sha256=self.profile_sha256,
             template_sha256=self.template_sha256,
@@ -389,6 +415,7 @@ def render_baf_diagnostic_prompts(
                 "decision_messages": package.decision_messages,
                 "explanation_messages": package.explanation_messages,
                 "payload": package.payload,
+                "reference_fields": package.reference_fields,
                 "prompt_version": package.prompt_version,
                 "profile_sha256": package.profile_sha256,
                 "template_sha256": package.template_sha256,
@@ -458,6 +485,9 @@ def build_prompt_perturbations(
 ) -> list[dict[str, Any]]:
     """Create deterministic group ablations and reference-value field replacements."""
     payload = json.loads(json.dumps(record["payload"]))
+    reference_fields = record.get("reference_fields")
+    if not isinstance(reference_fields, Mapping):
+        raise TypeError("Diagnostic record is missing reference_fields")
     perturbations: list[dict[str, Any]] = []
     upstream = json.loads(json.dumps(payload))
     upstream["upstream_context"] = "WITHHELD_FOR_DIAGNOSTIC"
@@ -476,8 +506,9 @@ def build_prompt_perturbations(
             continue
         group_name, public_name = field_locations[field]
         changed = json.loads(json.dumps(payload))
-        context = changed[group_name][public_name]
-        context["value"] = context["ctx"]["ref"]
+        changed[group_name][public_name] = json.loads(
+            json.dumps(reference_fields[group_name][public_name])
+        )
         perturbations.append(_perturbation_record(record, f"reference:{field}", changed))
     return perturbations
 
@@ -523,48 +554,45 @@ def _missing_mask(field: str, values: pd.Series) -> pd.Series:
     return pd.Series(False, index=values.index)
 
 
-def _field_context(field: str, rendered: Any, profile: Mapping[str, Any]) -> dict[str, Any]:
+def _compact_field_context(
+    field: str, rendered: Any, profile: Mapping[str, Any]
+) -> dict[str, Any]:
     field_profile = profile["fields"][field]
-    common = {
-        "meaning": field_profile["meaning"],
-    }
+    common = {"v": _compact_value(rendered)}
     if field_profile["anonymized"]:
-        common["anonymous_code"] = True
+        common["anon"] = True
     if field_profile["kind"] == "categorical":
         key = _categorical_profile_key(field, rendered)
         if key not in field_profile["values"]:
-            common["ctx"] = {
-                "ref": field_profile["reference_value"],
-                "n": 0,
-                "rate": profile["base_fraud_rate"],
-                "lift": 1.0,
-                "status": "unseen_in_train",
-            }
+            common.update(
+                {
+                    "n": 0,
+                    "rate": _compact_number(profile["base_fraud_rate"]),
+                    "lift": 1.0,
+                    "status": "unseen_in_train",
+                }
+            )
             return common
         summary = field_profile["values"][key]
-        common["ctx"] = {
-            "ref": field_profile["reference_value"],
-            "n": summary["count"],
-            "rate": summary["smoothed_fraud_rate"],
-            "lift": summary["lift_vs_base"],
-        }
+        common.update(
+            {
+                "n": summary["count"],
+                "rate": _compact_number(summary["smoothed_fraud_rate"]),
+                "lift": _compact_number(summary["lift_vs_base"]),
+            }
+        )
         return common
     if rendered == "MISSING":
         summary = field_profile["missing"]
-        context = {
-            "ref": field_profile["reference_value"],
-            "status": "missing",
-        }
+        common["status"] = "missing"
         if summary is not None:
-            context.update(
+            common.update(
                 {
                     "n": summary["count"],
-                    "share": summary["share"],
-                    "fraud_rate": summary["smoothed_fraud_rate"],
-                    "lift": summary["lift_vs_base"],
+                    "rate": _compact_number(summary["smoothed_fraud_rate"]),
+                    "lift": _compact_number(summary["lift_vs_base"]),
                 }
             )
-        common["ctx"] = context
         return common
     value = float(rendered)
     grid = np.asarray(field_profile["percentile_grid"], dtype=float)
@@ -579,13 +607,27 @@ def _field_context(field: str, rendered: Any, profile: Mapping[str, Any]) -> dic
         ),
         bins[-1],
     )
-    common["ctx"] = {
-        "ref": field_profile["reference_value"],
-        "pct": percentile,
-        "rate": bin_summary["smoothed_fraud_rate"],
-        "lift": bin_summary["lift_vs_base"],
-    }
+    common.update(
+        {
+            "pct": _compact_number(percentile),
+            "rate": _compact_number(bin_summary["smoothed_fraud_rate"]),
+            "lift": _compact_number(bin_summary["lift_vs_base"]),
+        }
+    )
     return common
+
+
+def _compact_value(value: Any) -> Any:
+    if isinstance(value, float):
+        return _compact_number(value)
+    return value
+
+
+def _compact_number(value: Any) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Diagnostic statistical context contains a non-finite number")
+    return float(f"{number:.6g}")
 
 
 def _categorical_profile_key(field: str, value: Any) -> str:
