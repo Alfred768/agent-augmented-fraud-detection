@@ -5,11 +5,14 @@
 The current research track uses Feedzai BAF Base to test a calibrated LightGBM
 followed by selective Qwen3.5-4B review of the 30% applications immediately below
 the upstream block threshold.
-It compares the frozen base reviewer with independent QLoRA SFT and QLoRA GRPO
-under one fixed prompt and a deterministic level-5 rejection policy.
+The completed v1 Base reviewer is retained as a negative baseline. A bounded
+semantic-profile diagnostic now runs before any QLoRA SFT or GRPO so anonymized
+BAF category codes are not assigned invented business meanings.
 
 Start with the [BAF experiment contract](docs/baf-application-review-experiment.md)
-and run the six notebooks in [`notebooks/baf`](notebooks/baf). This is an original
+and run the seven notebooks in [`notebooks/baf`](notebooks/baf). Notebook 03a has
+an explicit manual gate; notebooks 04 and 05 stay paused until its review is
+approved. This is an original
 bank-account-application experiment inspired by a general staged-review pattern;
 it is not presented as a Coinbase reproduction.
 

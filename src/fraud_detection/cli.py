@@ -13,6 +13,12 @@ import numpy as np
 import pandas as pd
 
 from fraud_detection.baf.data import baf_report, canonicalize_baf
+from fraud_detection.baf.diagnostics import (
+    build_baf_semantic_profile,
+    render_baf_diagnostic_prompts,
+    render_baf_semantic_review_prompts,
+    semantic_profile_sha256,
+)
 from fraud_detection.baf.evaluation import evaluate_baf_reviewer
 from fraud_detection.baf.prompt import (
     BafApplicationPromptBuilder,
@@ -260,6 +266,116 @@ def command_build_baf_prompts(args: argparse.Namespace) -> None:
             "\n".join(record["application_id"] for record in records).encode("utf-8")
         ).hexdigest(),
         "balanced_ground_truth": bool(args.balance_ground_truth),
+    }
+    manifest_path = output.with_suffix(".manifest.json")
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(json.dumps({"manifest": str(manifest_path), **manifest}, indent=2))
+
+
+def command_build_baf_semantic_profile(args: argparse.Namespace) -> None:
+    applications = pd.read_parquet(args.data)
+    predictions = pd.read_parquet(args.predictions)
+    profile = build_baf_semantic_profile(
+        applications,
+        predictions,
+        split=args.split,
+        prior_strength=float(args.prior_strength),
+        quantile_bins=int(args.quantile_bins),
+    )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(profile, indent=2), encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                "output": str(output),
+                "rows": profile["rows"],
+                "base_fraud_rate": profile["base_fraud_rate"],
+                "profile_sha256": profile["profile_sha256"],
+            },
+            indent=2,
+        )
+    )
+
+
+def command_build_baf_diagnostic_prompts(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    applications = pd.read_parquet(args.data)
+    predictions = pd.read_parquet(args.predictions)
+    profile_path = Path(args.profile)
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    if profile.get("profile_sha256") != semantic_profile_sha256(profile):
+        raise ValueError("Semantic profile hash does not match its contents")
+    sample_size = int(args.score_quantiles) * 2 * int(args.per_label_per_quantile)
+    if args.sample_size is not None and int(args.sample_size) != sample_size:
+        raise ValueError(
+            "--sample-size must equal score_quantiles * 2 labels * per_label_per_quantile"
+        )
+    records = render_baf_diagnostic_prompts(
+        applications,
+        predictions,
+        profile,
+        split=args.split,
+        score_quantiles=int(args.score_quantiles),
+        per_label_per_quantile=int(args.per_label_per_quantile),
+        random_state=int(args.seed),
+        target_input_tokens=int(config["prompt"]["target_input_tokens"]),
+    )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+    manifest = {
+        "output": str(output),
+        "rows": len(records),
+        "split": args.split,
+        "labels": pd.Series([record["ground_truth"] for record in records])
+        .value_counts()
+        .sort_index()
+        .to_dict(),
+        "score_quantiles": int(args.score_quantiles),
+        "per_label_per_quantile": int(args.per_label_per_quantile),
+        "seed": int(args.seed),
+        "profile_sha256": profile["profile_sha256"],
+        "prompt_sha256": _sha256(output),
+    }
+    manifest_path = output.with_suffix(".manifest.json")
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(json.dumps({"manifest": str(manifest_path), **manifest}, indent=2))
+
+
+def command_build_baf_semantic_prompts(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    applications = pd.read_parquet(args.data)
+    predictions = pd.read_parquet(args.predictions)
+    profile = json.loads(Path(args.profile).read_text(encoding="utf-8"))
+    approval = json.loads(Path(args.approval_manifest).read_text(encoding="utf-8"))
+    if approval.get("approved") is not True:
+        raise ValueError("Semantic full-cohort prompt requires explicit manual approval")
+    if approval.get("approved_prompt_version") != "baf-application-review-v2":
+        raise ValueError("Approval manifest does not select baf-application-review-v2")
+    if approval.get("profile_sha256") != profile.get("profile_sha256"):
+        raise ValueError("Approval manifest and semantic profile hashes do not match")
+    records = render_baf_semantic_review_prompts(
+        applications,
+        predictions,
+        profile,
+        split=args.split,
+        target_input_tokens=int(config["prompt"]["target_input_tokens"]),
+    )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+    manifest = {
+        "output": str(output),
+        "rows": len(records),
+        "split": args.split,
+        "profile_sha256": profile["profile_sha256"],
+        "prompt_sha256": _sha256(output),
+        "approved_full_run": True,
     }
     manifest_path = output.with_suffix(".manifest.json")
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -1109,6 +1225,47 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["train_oof", "validation", "test"],
     )
     baf_prompts.set_defaults(func=command_build_baf_prompts)
+
+    baf_profile = commands.add_parser(
+        "build-baf-semantic-profile",
+        help="Fit train-only semantic and statistical context for BAF diagnostics",
+    )
+    baf_profile.add_argument("--data", required=True)
+    baf_profile.add_argument("--predictions", required=True)
+    baf_profile.add_argument("--output", required=True)
+    baf_profile.add_argument("--split", choices=["train_oof"], default="train_oof")
+    baf_profile.add_argument("--prior-strength", type=float, default=100.0)
+    baf_profile.add_argument("--quantile-bins", type=int, default=10)
+    baf_profile.set_defaults(func=command_build_baf_semantic_profile)
+
+    baf_diagnostic_prompts = commands.add_parser(
+        "build-baf-diagnostic-prompts",
+        help="Build a balanced real-row BAF semantic diagnostic sample",
+    )
+    baf_diagnostic_prompts.add_argument("--config", required=True)
+    baf_diagnostic_prompts.add_argument("--data", required=True)
+    baf_diagnostic_prompts.add_argument("--predictions", required=True)
+    baf_diagnostic_prompts.add_argument("--profile", required=True)
+    baf_diagnostic_prompts.add_argument("--output", required=True)
+    baf_diagnostic_prompts.add_argument("--split", choices=["validation"], default="validation")
+    baf_diagnostic_prompts.add_argument("--score-quantiles", type=int, default=5)
+    baf_diagnostic_prompts.add_argument("--per-label-per-quantile", type=int, default=10)
+    baf_diagnostic_prompts.add_argument("--sample-size", type=int, default=100)
+    baf_diagnostic_prompts.add_argument("--seed", type=int, default=2026)
+    baf_diagnostic_prompts.set_defaults(func=command_build_baf_diagnostic_prompts)
+
+    baf_semantic_prompts = commands.add_parser(
+        "build-baf-semantic-prompts",
+        help="Render an approved full-cohort BAF semantic-profile prompt",
+    )
+    baf_semantic_prompts.add_argument("--config", required=True)
+    baf_semantic_prompts.add_argument("--data", required=True)
+    baf_semantic_prompts.add_argument("--predictions", required=True)
+    baf_semantic_prompts.add_argument("--profile", required=True)
+    baf_semantic_prompts.add_argument("--approval-manifest", required=True)
+    baf_semantic_prompts.add_argument("--output", required=True)
+    baf_semantic_prompts.add_argument("--split", choices=["validation"], default="validation")
+    baf_semantic_prompts.set_defaults(func=command_build_baf_semantic_prompts)
 
     prompt_variants = commands.add_parser(
         "build-prompt-variants",

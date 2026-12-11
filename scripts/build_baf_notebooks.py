@@ -593,6 +593,323 @@ def build_base() -> dict[str, Any]:
     )
 
 
+def build_white_box_diagnostic() -> dict[str, Any]:
+    return notebook(
+        [
+            markdown(
+                """
+                # BAF 03a — Semantic-profile gray-box diagnostic
+
+                **Outcome:** a bounded 100-row diagnostic using real validation-review
+                applications, train-only statistical context, structured evidence, relative
+                risk-candidate probabilities, and input perturbations.
+
+                This notebook does not overwrite the completed v1 Base result. Feedzai's BA/CA
+                category values are anonymized, so the model receives their train-period frequency
+                and fraud association rather than an invented literal meaning. SFT and GRPO remain
+                paused until the diagnostic is manually approved.
+                """
+            ),
+            bootstrap("[dev,llm]"),
+            code(
+                """
+                import json
+                import subprocess
+                import sys
+
+                import matplotlib.pyplot as plt
+                import pandas as pd
+                import torch
+                from huggingface_hub import model_info
+                from sklearn.metrics import average_precision_score, roc_auc_score
+
+                assert torch.cuda.is_available(), 'Select a Colab GPU runtime.'
+                print(torch.cuda.get_device_name(0))
+
+                CANONICAL = BAF_ROOT / 'data/canonical/baf-base-v1.parquet'
+                PREDICTIONS = BAF_ROOT / 'upstream/review_predictions.parquet'
+                DIAGNOSTIC_ROOT = RUN_ROOT / 'diagnostics/semantic-profile-v1'
+                DIAGNOSTIC_ROOT.mkdir(parents=True, exist_ok=True)
+                PROFILE = DIAGNOSTIC_ROOT / 'train_oof_semantic_profile.json'
+                DIAGNOSTIC_PROMPTS = DIAGNOSTIC_ROOT / 'validation_diagnostic_100.jsonl'
+                DIAGNOSTIC_OUTPUT = DIAGNOSTIC_ROOT / 'base_diagnostic_100.parquet'
+                PERTURBATIONS = DIAGNOSTIC_ROOT / 'base_diagnostic_perturbations.parquet'
+                APPROVAL_MANIFEST = DIAGNOSTIC_ROOT / 'manual_approval.json'
+
+                assert CANONICAL.exists(), 'Run BAF notebook 01 first.'
+                assert PREDICTIONS.exists(), 'Run BAF notebook 02 first.'
+                MODEL_ID = 'Qwen/Qwen3.5-4B'
+                MODEL_REVISION = model_info(MODEL_ID).sha
+                print('Pinned diagnostic model:', MODEL_ID, MODEL_REVISION)
+                """
+            ),
+            markdown(
+                """
+                ## 1. Build train-only semantic context
+
+                All rates and quantiles come from `train_oof` applications routed to review.
+                Validation labels are used only later for sampling and after-the-fact comparison.
+                """
+            ),
+            code(
+                """
+                subprocess.run(
+                    [sys.executable, '-m', 'fraud_detection.cli',
+                     'build-baf-semantic-profile', '--data', str(CANONICAL),
+                     '--predictions', str(PREDICTIONS), '--output', str(PROFILE),
+                     '--split', 'train_oof', '--prior-strength', '100',
+                     '--quantile-bins', '10'],
+                    cwd=PROJECT_ROOT, check=True,
+                )
+                profile = json.loads(PROFILE.read_text())
+                print('Profile hash:', profile['profile_sha256'])
+                print('Train-review rows:', profile['rows'])
+                print('Train-review fraud rate:', f"{profile['base_fraud_rate']:.4%}")
+
+                category_rows = []
+                for field in ['housing_status', 'employment_status', 'payment_type']:
+                    for value, context in profile['fields'][field]['values'].items():
+                        category_rows.append({
+                            'field': field, 'anonymous_value': value,
+                            'count': context['count'], 'share': context['share'],
+                            'smoothed_fraud_rate': context['smoothed_fraud_rate'],
+                            'lift_vs_train_review_base': context['lift_vs_base'],
+                        })
+                display(pd.DataFrame(category_rows).sort_values(['field', 'count'],
+                                                                 ascending=[True, False]))
+                """
+            ),
+            markdown(
+                """
+                ## 2. Select 100 real applications
+
+                The set contains 10 legitimate and 10 fraudulent applications in each of five
+                upstream-score quantiles. It is a diagnostic set, not a natural-prevalence metric
+                estimate. Ground truth is stored outside the model-visible messages.
+                """
+            ),
+            code(
+                """
+                subprocess.run(
+                    [sys.executable, '-m', 'fraud_detection.cli',
+                     'build-baf-diagnostic-prompts', '--config', str(BAF_CONFIG_PATH),
+                     '--data', str(CANONICAL), '--predictions', str(PREDICTIONS),
+                     '--profile', str(PROFILE), '--output', str(DIAGNOSTIC_PROMPTS),
+                     '--split', 'validation', '--score-quantiles', '5',
+                     '--per-label-per-quantile', '10', '--sample-size', '100',
+                     '--seed', '2026'],
+                    cwd=PROJECT_ROOT, check=True,
+                )
+                diagnostic_records = [
+                    json.loads(line) for line in DIAGNOSTIC_PROMPTS.read_text().splitlines()
+                    if line
+                ]
+                diagnostic_frame = pd.DataFrame(diagnostic_records)
+                display(diagnostic_frame.groupby(['score_quantile', 'ground_truth'])
+                        .size().rename('rows').unstack())
+                assert len(diagnostic_frame) == 100
+                assert diagnostic_frame.approximate_tokens.max() <= 2048
+                sample = diagnostic_records[0]
+                assert 'ground_truth' not in json.dumps(sample['decision_messages'])
+                print(sample['decision_messages'][0]['content'])
+                print(json.dumps(sample['payload'], indent=2)[:12000])
+                """
+            ),
+            markdown(
+                """
+                ## 3. Run bounded diagnostic inference
+
+                The runner checkpoints every five applications, prints progress/GPU memory, and
+                resumes only when model, revision, prompt hash, and row order still match.
+                """
+            ),
+            code(
+                """
+                run_streaming(
+                    [sys.executable, str(PROJECT_ROOT / 'scripts/diagnose_baf_qwen.py'),
+                     '--model', MODEL_ID, '--revision', MODEL_REVISION,
+                     '--prompts', str(DIAGNOSTIC_PROMPTS),
+                     '--output', str(DIAGNOSTIC_OUTPUT),
+                     '--perturbations-output', str(PERTURBATIONS),
+                     '--max-input-tokens', '2048', '--explanation-tokens', '256',
+                     '--checkpoint-every', '5', '--progress-every', '5',
+                     '--load-in-4bit', '--bnb-4bit-use-double-quant'],
+                    cwd=PROJECT_ROOT,
+                )
+                results = pd.read_parquet(DIAGNOSTIC_OUTPUT)
+                perturbations = pd.read_parquet(PERTURBATIONS)
+                assert len(results) == 100
+                display(results.head())
+                """
+            ),
+            markdown(
+                """
+                ## 4. Inspect decisions, explanations, and sensitivity
+
+                Relative candidate probabilities compare only the five exact risk-level strings;
+                they are not calibrated fraud probabilities. Explanation text is model-generated
+                audit evidence, not hidden chain-of-thought.
+                """
+            ),
+            code(
+                """
+                valid_decisions = results.decision_risk_level.notna()
+                score = results.relative_expected_risk
+                audit_summary = {
+                    'decision_parse_success': float(valid_decisions.mean()),
+                    'explanation_json_success': float(results.explanation_valid.mean()),
+                    'decision_explanation_agreement': float(
+                        results.decision_risk_level.eq(results.explanation_risk_level).mean()
+                    ),
+                    'invalid_field_citation_rows': int(
+                        results.invalid_cited_fields.fillna('[]').ne('[]').sum()
+                    ),
+                    'anonymous_mapping_warning_rows': int(
+                        results.anonymous_mapping_warning.fillna(False).sum()
+                    ),
+                    'diagnostic_roc_auc_balanced_sample': float(
+                        roc_auc_score(results.ground_truth, score)
+                    ),
+                    'diagnostic_ap_balanced_sample': float(
+                        average_precision_score(results.ground_truth, score)
+                    ),
+                }
+                print(json.dumps(audit_summary, indent=2))
+                display(pd.crosstab(results.ground_truth,
+                                    results.decision_risk_level,
+                                    margins=True))
+                display(results.groupby('decision_risk_level').agg(
+                    rows=('application_id', 'size'),
+                    fraud_rate=('ground_truth', 'mean'),
+                    mean_relative_p5=('relative_p_level_5', 'mean'),
+                ))
+
+                fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+                for label, group in results.groupby('ground_truth'):
+                    axes[0].hist(group.relative_p_level_5, bins=15, alpha=0.55,
+                                 label='fraud' if label else 'legitimate')
+                axes[0].set_title('Relative Level-5 probability on diagnostic cases')
+                axes[0].set_xlabel('Relative P(Level 5) among exact candidates')
+                axes[0].set_ylabel('Applications')
+                axes[0].legend()
+                risk_counts = pd.crosstab(results.decision_risk_level,
+                                          results.ground_truth)
+                risk_counts.plot(kind='bar', ax=axes[1], color=['#2563EB', '#D97706'])
+                axes[1].set_title('Generated risk level by ground truth')
+                axes[1].set_xlabel('Risk level')
+                axes[1].set_ylabel('Applications')
+                axes[1].legend(['legitimate', 'fraud'])
+                plt.tight_layout()
+                plt.show()
+                """
+            ),
+            code(
+                """
+                review_columns = [
+                    'application_id', 'ground_truth', 'upstream_score',
+                    'decision_risk_level', 'relative_p_level_5',
+                    'relative_expected_risk', 'explanation_risk_level',
+                    'invalid_cited_fields', 'anonymous_mapping_warning',
+                    'decision_response', 'explanation_response',
+                ]
+                hard_cases = pd.concat([
+                    results.loc[results.ground_truth.eq(0)].nlargest(
+                        10, 'relative_p_level_5'),
+                    results.loc[results.ground_truth.eq(1)].nsmallest(
+                        10, 'relative_p_level_5'),
+                ])
+                display(hard_cases[review_columns])
+
+                sensitivity = perturbations.groupby('perturbation').agg(
+                    cases=('application_id', 'nunique'),
+                    mean_delta_p5=('delta_p_level_5', 'mean'),
+                    mean_abs_delta_p5=('delta_p_level_5', lambda values: values.abs().mean()),
+                ).sort_values('mean_abs_delta_p5', ascending=False)
+                display(sensitivity)
+                """
+            ),
+            markdown(
+                """
+                ## 5. Manual gate
+
+                Review the hard cases and raw explanations above. Approval freezes a separate v2
+                evidence contract and permits full validation inference. It never overwrites v1.
+                Leave the switch `False` until the outputs match the intended use of anonymous
+                categories and the Level-5 policy.
+                """
+            ),
+            code(
+                """
+                APPROVE_FULL_RUN = False
+
+                if not APPROVE_FULL_RUN:
+                    print('STOPPED BY DESIGN: diagnostic is complete; full v2 inference is disabled.')
+                    print('Do not run notebooks 04 or 05 until this diagnostic is approved.')
+                else:
+                    approval = {
+                        'approved': True,
+                        'approved_prompt_version': 'baf-application-review-v2',
+                        'profile_sha256': profile['profile_sha256'],
+                        'diagnostic_prompt_sha256': json.loads(
+                            DIAGNOSTIC_PROMPTS.with_suffix('.manifest.json').read_text()
+                        )['prompt_sha256'],
+                        'model_id': MODEL_ID,
+                        'model_revision': MODEL_REVISION,
+                        'repository_commit': GIT_COMMIT,
+                    }
+                    APPROVAL_MANIFEST.write_text(json.dumps(approval, indent=2))
+                    V2_PROMPTS = DIAGNOSTIC_ROOT / 'validation_semantic_v2.jsonl'
+                    V2_OUTPUT = DIAGNOSTIC_ROOT / (
+                        f'validation_semantic_v2_bs{INFERENCE_BATCH_SIZE}.parquet'
+                    )
+                    V2_REPORT = DIAGNOSTIC_ROOT / 'validation_semantic_v2_report.json'
+                    subprocess.run(
+                        [sys.executable, '-m', 'fraud_detection.cli',
+                         'build-baf-semantic-prompts', '--config', str(BAF_CONFIG_PATH),
+                         '--data', str(CANONICAL), '--predictions', str(PREDICTIONS),
+                         '--profile', str(PROFILE),
+                         '--approval-manifest', str(APPROVAL_MANIFEST),
+                         '--output', str(V2_PROMPTS),
+                         '--split', 'validation'],
+                        cwd=PROJECT_ROOT, check=True,
+                    )
+                    run_streaming(
+                        [sys.executable, str(PROJECT_ROOT / 'scripts/evaluate_qwen.py'),
+                         '--model', MODEL_ID, '--revision', MODEL_REVISION,
+                         '--prompts', str(V2_PROMPTS), '--split', 'validation',
+                         '--output', str(V2_OUTPUT), '--id-field', 'application_id',
+                         '--batch-size', str(INFERENCE_BATCH_SIZE),
+                         '--checkpoint-every', str(INFERENCE_CHECKPOINT_EVERY),
+                         '--progress-every', str(INFERENCE_PROGRESS_EVERY),
+                         '--max-prompt-length', '2048', '--max-new-tokens', '8',
+                         '--load-in-4bit', '--bnb-4bit-use-double-quant',
+                         '--language-model-only'],
+                        cwd=PROJECT_ROOT,
+                    )
+                    subprocess.run(
+                        [sys.executable, '-m', 'fraud_detection.cli',
+                         'score-baf-reviewers', '--data', str(CANONICAL),
+                         '--predictions', str(PREDICTIONS), '--split', 'validation',
+                         '--system', f'semantic_v2={V2_OUTPUT}',
+                         '--output', str(V2_REPORT)],
+                        cwd=PROJECT_ROOT, check=True,
+                    )
+                    print(V2_REPORT.read_text())
+                """
+            ),
+            markdown(
+                """
+                **Next:** do not start SFT or GRPO merely because this notebook executed. First
+                inspect the explanations, candidate-probability separation, and perturbation table.
+                Promotion of v2 creates a new experiment contract; v1 remains the negative Base
+                benchmark.
+                """
+            ),
+        ],
+        accelerator="T4",
+    )
+
+
 def build_sft() -> dict[str, Any]:
     return notebook(
         [
@@ -1162,6 +1479,7 @@ def main() -> None:
     write_notebook("01_prepare_baf.ipynb", build_prepare())
     write_notebook("02_upstream_and_router.ipynb", build_upstream())
     write_notebook("03_fixed_prompt_and_base.ipynb", build_base())
+    write_notebook("03a_white_box_diagnostic.ipynb", build_white_box_diagnostic())
     write_notebook("04_sft.ipynb", build_sft())
     write_notebook("05_grpo.ipynb", build_grpo())
     write_notebook("06_frozen_evaluation.ipynb", build_evaluation())

@@ -128,6 +128,32 @@ guardrails, recall is the primary selection metric.
 A system that fails is still a valid experimental result; do not repair the prompt
 after observing validation without declaring a new experiment.
 
+## Semantic-profile diagnostic after the v1 Base result
+
+The completed v1 Base run remains an immutable negative baseline. Before spending GPU
+time on SFT or GRPO, notebook `03a_white_box_diagnostic.ipynb` runs a separate bounded
+diagnostic over 100 real validation-review applications: 50 fraud and 50 legitimate,
+with 10 of each class sampled from every upstream-score quintile. This balanced sample
+is for failure analysis only and is not a natural-prevalence performance estimate.
+
+The publisher describes `payment_type`, `employment_status`, and `housing_status`
+values as anonymized categories. The diagnostic must therefore never claim that codes
+such as `BA` or `CA` have a literal real-world meaning. Instead it supplies field
+definitions plus frequency, smoothed fraud rate, lift, percentile, and quantile-bin
+context fitted only on `train_oof` review rows. Validation labels remain outside every
+model-visible message.
+
+The diagnostic records three distinct surfaces: the generated risk level, normalized
+relative likelihood across the five exact risk-level completions, and a structured
+model-generated audit explanation. The explanation is not treated as faithful hidden
+reasoning. Ten hard cases also receive group ablations and train-reference value
+replacements so explanation claims can be compared with input sensitivity.
+
+Full semantic-profile v2 validation inference is guarded by an explicit
+`APPROVE_FULL_RUN = True` switch. Approval writes a separate manifest and artifact
+tree; it never overwrites v1. Notebooks 04 and 05 remain paused until that review is
+complete and a prompt version is explicitly selected.
+
 ## Cost-aware runtime plan
 
 | Stage | First choice | Escalation rule |
@@ -155,9 +181,10 @@ Google Drive:
 1. [`01_prepare_baf.ipynb`](../notebooks/baf/01_prepare_baf.ipynb)
 2. [`02_upstream_and_router.ipynb`](../notebooks/baf/02_upstream_and_router.ipynb)
 3. [`03_fixed_prompt_and_base.ipynb`](../notebooks/baf/03_fixed_prompt_and_base.ipynb)
-4. [`04_sft.ipynb`](../notebooks/baf/04_sft.ipynb)
-5. [`05_grpo.ipynb`](../notebooks/baf/05_grpo.ipynb)
-6. [`06_frozen_evaluation.ipynb`](../notebooks/baf/06_frozen_evaluation.ipynb)
+4. [`03a_white_box_diagnostic.ipynb`](../notebooks/baf/03a_white_box_diagnostic.ipynb)
+5. [`04_sft.ipynb`](../notebooks/baf/04_sft.ipynb), only after diagnostic approval
+6. [`05_grpo.ipynb`](../notebooks/baf/05_grpo.ipynb), only after diagnostic approval
+7. [`06_frozen_evaluation.ipynb`](../notebooks/baf/06_frozen_evaluation.ipynb)
 
 Because the router changed from 10% to 30%, notebook 02 must be rerun before
 notebook 03. Prompt datasets, inference checkpoints, and reports produced for the
